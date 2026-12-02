@@ -85,6 +85,11 @@ test('说明页"当前环节"接线完整：采集 → 推送 → 展示', () =>
   // 载荷：phase / phaseAt / 兜底文案三件套
   assert.match(mainJs, /phase: server\.phaseLine \|\| ''/, '载荷要带 phase')
   assert.match(mainJs, /phaseAt: server\.phaseAt \|\| 0/, '载荷要带 phaseAt（页面据此标注"N 秒前"）')
+  // 来源：装插件那一段是启动器自己写的（服务已停，不可能有服务日志），前缀不能冒充
+  assert.match(mainJs, /phaseFrom: server\.phaseFrom \|\| ''/, '载荷要带 phaseFrom')
+  assert.match(mainJs, /function noteLauncherPhase\(text\)/, '启动器要有自己的环节写入点')
+  assert.match(mainJs, /noteLauncherPhase\('正在安装 ' \+ d\.name/, '首启批次要报"正在装哪个插件"')
+  assert.match(loadingJs, /progressData\.phaseFrom === 'launcher' \? '当前：'/, '页面按来源换前缀')
   assert.match(mainJs, /phaseFallback: startProgress\.PHASE_FALLBACK/, '兜底文案由主进程给，页面不自己编')
   // 等待循环里要持续推（否则晚加载/刚刷新的说明页拿不到环节）
   const loop = mainJs.slice(mainJs.indexOf('const deadline = Date.now() + READY_TIMEOUT_SEC * 1000'))

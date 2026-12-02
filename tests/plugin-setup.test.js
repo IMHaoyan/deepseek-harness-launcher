@@ -13,7 +13,7 @@ const driver = main.slice(start, end)
 function harness(options = {}) {
   const Config = { pluginSetupChoice: 'install', pluginSetupSelectedIds: null, pluginMarketAutoTryVersion: '', pluginMarketDeclined: false,
     pluginAutoInstallTriedVersion: '', pluginAutoDeclined: {}, ...options.config }
-  const calls = { queries: [], resolved: [], installs: [], events: [], saves: 0, locks: 0, releases: 0, stops: 0, applied: [], starts: 0, broadcasts: 0 }
+  const calls = { queries: [], resolved: [], installs: [], events: [], envFailures: [], saves: 0, locks: 0, releases: 0, stops: 0, applied: [], starts: 0, broadcasts: 0 }
   const installed = new Set(options.installed || [])
   let version = '1.4.15-alpha.3'
   const ctx = {
@@ -48,9 +48,10 @@ function harness(options = {}) {
     applyPluginChange: async (verb, version, spec) => { calls.applied.push({ verb, version, spec }); calls.events.push('apply'); return options.apply !== false },
     handleStart: async () => { calls.starts++; calls.events.push('start'); return options.start !== false },
     saveConfig: () => { calls.saves++; if (options.onSave) options.onSave(Config); return options.save !== false },
-    broadcastState: () => { calls.broadcasts++ }, log() {}, notify() {}, consoleIsOpen: () => true,
+    broadcastState: () => { calls.broadcasts++ }, noteLauncherPhase() {}, markLoadingProgress() {}, log() {}, notify() {}, consoleIsOpen: () => true,
     clearPluginEnvFailure: () => { if (options.clearThrows) throw new Error('记账异常') },
-    notePluginEnvFailure() {}, notePluginReleaseAgeRetry() {}, invalidatePluginInventory() {},
+    notePluginEnvFailure: (id, action, info) => { calls.envFailures.push({ id, action, kind: info && info.kind }) },
+    notePluginReleaseAgeRetry() {}, invalidatePluginInventory() {},
   }
   const names = Object.keys(ctx)
   const api = new Function(...names, driver + '\nreturn { maybeAutoInstallRecommendedPlugins, runAutoInstallPlugins, setPluginSetupChoice, pluginSetupPlugins, normalizePluginSetupSelection, pluginSetup, getPromise: () => autoPluginPromise };')(...names.map((key) => ctx[key]))
@@ -124,6 +125,38 @@ for (const all of [false, true]) test(all ? '全失败：只恢复基础服务�
   assert.equal(api.pluginSetup.running, false)
   assert.match(api.pluginSetup.error, /npm 安装失败/)
   if (!all) assert.doesNotMatch(calls.applied[0].spec.name, /推荐A/, '失败项不能进入已安装通知')
+})
+
+test('构建脚本审批失败：停在第一个插件，只解释一次，没轮到的插件也必须进重试清单', async () => {
+  const { api, calls } = harness({ install: async (npm) => {
+    if (npm === 'pkg-a') {
+      return {
+        ok: false,
+        error: 'dsh plugin 退出码 1：…（中略）…',
+        env: {
+          kind: 'build-approval',
+          title: '插件依赖的安装脚本等待批准',
+          reason: 'pnpm 已阻止尚未批准的依赖构建脚本（@dataiku/uv@0.12.0）；请在 profile 目录运行 pnpm approve-builds',
+          builds: ['@dataiku/uv@0.12.0'],
+        },
+      }
+    }
+    return { ok: true, version: '1.0.0' }
+  } })
+  await api.maybeAutoInstallRecommendedPlugins()
+  assert.deepEqual(calls.installs, ['dshmarket', 'pkg-a'], '构建审批失败后不应继续安装后面的插件')
+  assert.match(api.pluginSetup.error, /插件依赖的安装脚本等待批准/)
+  assert.match(api.pluginSetup.error, /@dataiku\/uv@0\.12\.0/)
+  assert.match(api.pluginSetup.error, /推荐B 因同一原因未安装/, '没轮到的插件要说清楚为什么没装')
+  assert.match(api.pluginSetup.error, /「允许构建并重试」/, '向导这一屏没有恢复按钮，必须指出真实可点的下一步')
+  // 本版本的自动代装已经记账（pluginAutoInstallTriedVersion），漏记就等于永远不补装。
+  assert.deepEqual(calls.envFailures, [
+    { id: 'a', action: 'install', kind: 'build-approval' },
+    { id: 'b', action: 'install', kind: 'build-approval' },
+  ], '停在第一个时，后面没轮到的插件也要记进重试清单')
+  assert.equal(api.pluginSetup.buildApproval, undefined, '不要留一个界面不消费的死字段')
+  assert.equal(api.pluginSetup.done, api.pluginSetup.total, '整批已收尾，进度不应停在中间')
+  assert.equal(calls.stops, 1, '整批只停一次服务')
 })
 
 test('停服后记账异常仍恢复服务并释放锁', async () => {

@@ -5,7 +5,8 @@ const assert = require('node:assert/strict')
 const startProgress = require('../start-progress')
 
 test('每个说明页的步骤数与约定一致（改流程时这里会先炸）', () => {
-  const expected = { start: 5, restart: 6, restartManual: 6, update: 5, plugin: 4, recovery: 6 }
+  // plugin 从 4 步变 5 步：装了插件才重启，说明页要能在"停服"之后如实停在"安装插件"那一步
+  const expected = { start: 5, restart: 6, restartManual: 6, update: 5, plugin: 5, recovery: 6 }
   for (const [reason, n] of Object.entries(expected)) {
     assert.equal(startProgress.stepsFor(reason).length, n, reason + ' 的步骤数变了')
   }

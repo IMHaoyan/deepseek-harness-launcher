@@ -27,6 +27,10 @@ const NPM_PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
 const EXACT_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
 const PROFILE_MANIFEST_MAX_BYTES = 1 * 1024 * 1024
 const CLI_TIMEOUT_MS = 15 * 60 * 1000 // 首次安装要拉完整依赖树，给足时间
+// 批准构建脚本之后的那次补装：包已经落盘，剩下的只是重建链接与补记 bundle。
+// 真机首启实测过 pnpm 打完 "Done" 却一直不退出（见 installByName 的兜底），
+// 所以这里给一个**短**上限 —— 卡住的代价不能是让首启向导等 15 分钟。
+const POST_APPROVAL_RETRY_TIMEOUT_MS = 2 * 60 * 1000
 const MAX_CLI_OUTPUT_BYTES = 64 * 1024
 
 let HOME = ''
@@ -125,6 +129,50 @@ function bundlesOf(manifest) {
   const dsh = (manifest && manifest.dsh && typeof manifest.dsh === 'object') ? manifest.dsh : {}
   const profile = (dsh.profile && typeof dsh.profile === 'object') ? dsh.profile : {}
   return Array.isArray(profile.bundles) && profile.bundles.every((b) => typeof b === 'string') ? profile.bundles : []
+}
+
+/**
+ * 从 pnpm 的 `Ignored build scripts:` 行里抠出精确的 包@版本 列表。
+ *
+ * pnpm 11 的这行可能一次列多个（逗号分隔），末尾还会带句号；DSHL 不能用
+ * output.slice(-N) 去猜，因为真正的错误码经常排在进度条前面。
+ * 只接受 npm 包名形状，避免把说明文字当包名传给 pnpm approve-builds。
+ */
+function parseIgnoredBuilds(output) {
+  const text = String(output == null ? '' : output)
+  const out = []
+  const PACKAGE = String.raw`(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[^\s,，]+)?`
+  const re = new RegExp(String.raw`Ignored build scripts:\s*([^\n]+)`, 'gu')
+  let match = re.exec(text)
+  while (match !== null) {
+    for (const raw of match[1].split(/[,，]/u)) {
+      const spec = raw.trim().replace(/[.。;；]+$/u, '')
+      if (!spec || !new RegExp('^' + PACKAGE + '$', 'u').test(spec)) continue
+      if (!out.includes(spec)) out.push(spec)
+    }
+    match = re.exec(text)
+  }
+  return out
+}
+
+/** 包名（去掉 @version，保留 scope 的 @）。 */
+function packageNameOf(spec) {
+  const value = String(spec || '')
+  const at = value.lastIndexOf('@')
+  return at > 0 ? value.slice(0, at) : value
+}
+
+/**
+ * 一个被 pnpm 拦截的构建项是否在受管白名单里 —— **只认精确的 包@版本**。
+ *
+ * 白名单是 DSHL 替用户预授权的边界：写成包名就等于放行这个包以后发布的每一个版本，
+ * 所以这里按精确匹配（fail-closed），不带版本的条目一律不算命中。
+ * 注意 pnpm approve-builds 落盘时按包名记录，那一步的粒度我们改不了（见 approveBuilds）。
+ */
+function isBuildAllowed(spec, allowlist) {
+  const value = String(spec == null ? '' : spec).trim()
+  if (!value) return false
+  return (Array.isArray(allowlist) ? allowlist : []).some((entry) => String(entry == null ? '' : entry).trim() === value)
 }
 
 /** 纯函数：从 profile manifest 判定插件是否已安装并启用。 */
@@ -394,12 +442,16 @@ function classifyEnvFailure(output) {
   const gate = parseVersionGate(text)
   if (gate) return versionGateFailure(gate)
   if (/ERR_PNPM_IGNORED_BUILDS|Ignored build scripts:/u.test(text)) {
+    const builds = parseIgnoredBuilds(text)
+    const named = builds.length ? '（' + builds.join('、') + '）' : ''
     return {
       kind: 'build-approval',
       title: '插件依赖的安装脚本等待批准',
-      reason: 'pnpm 已阻止尚未批准的依赖构建脚本；请在 ' + profileDir()
-        + ' 目录运行 pnpm approve-builds，仅批准你信任的依赖，然后回到这里重试安装。'
-        + '详情见日志中的 Ignored build scripts 列表。普通重试不会自动批准脚本。',
+      reason: 'pnpm 已阻止尚未批准的依赖构建脚本' + named + '。这些脚本会以你的用户权限运行，'
+        + '需要你确认：在「插件管理」页点「允许构建并重试」（会先停服务，批准后补装并重启）。'
+        + '也可以自己在 ' + profileDir() + ' 目录运行 pnpm approve-builds。'
+        + '普通重试不会自动批准脚本，详情见日志中的 Ignored build scripts 列表。',
+      builds,
       entries: [], recoversAt: '', recoverable: false,
     }
   }
@@ -451,7 +503,7 @@ function classifyEnvFailure(output) {
 }
 
 /** 跑一次 `dsh plugin`（不注入任何放行参数），失败时把完整输出挂在 error 上供上层分类。 */
-async function runCliOnce(args) {
+async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
   if (!envDetect) throw new Error('market: envDetect 未初始化')
   const env = await envDetect.detectEnv(false)
   if (!env || !env.plan) throw new Error('运行环境未就绪，无法安装插件')
@@ -485,7 +537,10 @@ async function runCliOnce(args) {
     }
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
-    const timer = setTimeout(() => { try { child.kill() } catch { /* noop */ } }, CLI_TIMEOUT_MS)
+    // 到点必须按**进程树**收尾：dsh 会把 pnpm 挂在 cmd.exe 下面，
+    // 只 kill 直接子进程会留下 pnpm 孤儿，继续占着 profile 与 store。
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; killSpawnTree(child) }, timeoutMs)
     child.on('error', (e) => { clearTimeout(timer); reject(e) })
     child.on('exit', (code) => {
       clearTimeout(timer)
@@ -495,9 +550,13 @@ async function runCliOnce(args) {
         log('dsh plugin 失败输出（最多保留 64 KiB）：\n' + output)
         // ★ 头部必须留着：错误码在最前面，只留尾部会切出 `TCHING_VERSION]` 这种残骸
         //   （2026-10-12 真实截图）。省略策略见 release-age.js 的 quoteForError。
-        const err = new Error('dsh plugin 退出码 ' + code + (output ? '：' + releaseAge.quoteForError(output) : ''))
+        const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+        const err = new Error(timedOut
+          ? 'dsh plugin 在 ' + seconds + ' 秒内没有结束（已终止它和它拉起的 pnpm）' + (output ? '：' + releaseAge.quoteForError(output) : '')
+          : 'dsh plugin 退出码 ' + code + (output ? '：' + releaseAge.quoteForError(output) : ''))
         err.exitCode = code
         err.output = output // 完整输出：分类 / 抠条目都靠它（错误文案里只留头+尾）
+        err.timedOut = timedOut // 调用方据此区分「被我们掐掉的」和「自己失败的」
         reject(err)
       }
     })
@@ -508,17 +567,18 @@ async function runCliOnce(args) {
  * add/remove 的统一入口：**先按策略默认跑**，只有被 24h 观察期整体拒绝时才用一次性放行重试一次。
  * 成功后回传 releaseAge（被拒条目 + 是否走了重试），界面据此解释「为什么别的工具这几天用不了」。
  */
-async function runCli(args) {
+async function runCli(args, opts = {}) {
   const list = Array.isArray(args) ? args : []
+  const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? opts.timeoutMs : CLI_TIMEOUT_MS
   try {
-    return await runCliOnce(list)
+    return await runCliOnce(list, timeoutMs)
   } catch (e) {
     if (!releaseAgeViolation(e && e.output)) throw e
     const entries = parseReleaseAgeEntries(e && e.output)
     log('pnpm 的 24h 新版本观察期拒绝了整份 lockfile（' + entries.length + ' 个条目）：'
       + (list[0] || '') + ' —— 一次性放行后重试')
     try {
-      const r = await runCliOnce(withReleaseAgeOverride(list))
+      const r = await runCliOnce(withReleaseAgeOverride(list), timeoutMs)
       return Object.assign({}, r, { releaseAge: { entries, retried: true } })
     } catch (e2) {
       const err = new Error(((e2 && e2.message) || String(e2)) + '（已用一次性放行重试过一次）')
@@ -527,6 +587,140 @@ async function runCli(args) {
       throw err
     }
   }
+}
+
+/**
+ * 构建脚本条目必须是「包名」或「包名@精确版本」，形状不对就整批拒绝（fail-closed）。
+ *
+ * 这些字符串最终会进 pnpm 的命令行：包名形状是白名单能守住的那道闸 ——
+ * 校验不过就不发命令，而不是发出去再指望 pnpm 自己报错。
+ */
+function normalizeBuildSpecs(specs) {
+  const list = []
+  for (const raw of (Array.isArray(specs) ? specs : [])) {
+    const spec = String(raw == null ? '' : raw).trim()
+    if (!spec) continue
+    const at = spec.lastIndexOf('@')
+    const name = at > 0 ? spec.slice(0, at) : spec
+    const version = at > 0 ? spec.slice(at + 1) : ''
+    if (!NPM_PACKAGE_PATTERN.test(name)) return { ok: false, error: '构建脚本的包名不合法：' + spec }
+    if (version && !EXACT_VERSION_PATTERN.test(version)) return { ok: false, error: '构建脚本的版本必须是精确版本：' + spec }
+    const key = version ? name + '@' + version : name
+    if (!list.includes(key)) list.push(key)
+  }
+  return { ok: true, list }
+}
+
+/**
+ * 从 npm 全局安装的 .cmd shim 里找出 pnpm 的 JS 入口。
+ *
+ * 为什么值得这么绕：直接跑 node <pnpm.mjs> 能同时绕开 Windows 上 .cmd 的两处坑 ——
+ * ① spawn 一个 .cmd 必须走 cmd.exe，而路径里的空格会被 cmd 的引号剥离规则切碎；
+ * ② shell:true 起出来的 cmd.exe 在超时时杀不掉底下的 node 子进程（会留孤儿）。
+ * shim 的布局是 npm 的固定产物（"%dp0%\node_modules\pnpm\bin\pnpm.mjs"），解析不到就返回空串走兜底。
+ */
+function resolvePnpmScript(pnpmPath) {
+  if (!/\.(cmd|bat)$/iu.test(pnpmPath)) return ''
+  let text = ''
+  try { text = fs.readFileSync(pnpmPath, 'utf8') } catch { return '' }
+  const match = /%dp0%[\\/]([^"\r\n]+?\.(?:mjs|cjs|js))/iu.exec(text)
+  if (!match) return ''
+  const script = path.resolve(path.dirname(pnpmPath), match[1])
+  return fs.existsSync(script) ? script : ''
+}
+
+/**
+ * 拼一条能真正跑起来的 pnpm 命令。
+ *
+ * 优先级：JS 入口（最稳） → Windows 上用 PATH 上的 pnpm（命令串里不出现绝对路径，
+ * 自然没有空格/引号问题；cwd 与 PATH 由调用方保证） → POSIX 直接执行。
+ * 参数只可能是 'approve-builds' 与已校验过的包名，因此拼进命令串是安全的。
+ */
+function pnpmLaunchCommand(env, args) {
+  const pnpmPath = String((env && env.pnpm && env.pnpm.path) || '')
+  const nodeCmd = (env && env.plan && env.plan.nodeCmd) || process.execPath
+  if (process.platform !== 'win32') return { cmd: pnpmPath, args }
+  const script = resolvePnpmScript(pnpmPath)
+  if (script) return { cmd: nodeCmd, args: [script, ...args] }
+  return { cmd: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'pnpm ' + args.join(' ')] }
+}
+
+/** 超时收尾：Windows 上 cmd.exe 包装层会留下 node 子进程，必须按进程树杀。 */
+function killSpawnTree(child) {
+  if (!child || !child.pid) return
+  if (process.platform === 'win32') {
+    try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }) } catch { /* noop */ }
+  }
+  try { child.kill() } catch { /* noop */ }
+}
+
+/**
+ * 用 pnpm 自己的 approve-builds 批准并执行一批依赖构建脚本。
+ *
+ * 为什么不让调用方直接写 pnpm-workspace.yaml：pnpm 11 的 allowBuilds 还参与
+ * modulesFile 的持久化与后续安装的校验，交给 pnpm 写能保证格式、版本键和“批准即执行”
+ * 的语义一致；DSHL 只负责把白名单给出的 包@版本 递过去。
+ *
+ * 粒度提醒：approve-builds 只按**包名**接收参数、也只按包名记账。我们在这里按 包@版本
+ * 校验，守的是「这次自动放行的是不是白名单里那一版」；同一个包以后发新版，pnpm 侧仍是
+ * 已批准状态（要收回得由用户删掉 profile 里那条 allowBuilds）。这条限制不是 DSHL 能改的。
+ *
+ * 调用前提：DSH 服务已停 —— approve-builds 会真的执行安装脚本、写 node_modules，
+ * 运行中的 dsh 正占着这些文件；包也已经在 node_modules 里（第一次 add 失败后 pnpm
+ * 已经把包放进去，此时 approve-builds 才看得到 pending 项）。
+ */
+async function approveBuilds(specs) {
+  const normalized = normalizeBuildSpecs(specs)
+  if (!normalized.ok) return normalized
+  const list = normalized.list
+  if (list.length === 0) return { ok: false, error: '没有被 pnpm 拦截的构建脚本' }
+  if (!envDetect) throw new Error('market: envDetect 未初始化')
+  const env = await envDetect.detectEnv(false)
+  if (!env || !env.plan) throw new Error('运行环境未就绪，无法批准构建脚本')
+  if (!pnpmReady(env)) {
+    const detail = env.pnpm ? (env.pnpm.detail || '未就绪') : '未检测到 pnpm'
+    throw new Error('pnpm 未就绪：' + detail + '。请先在运行环境页安装/修复 pnpm。')
+  }
+  const { nodeCmd } = env.plan
+  const nodeDir = nodeCmd.includes(path.sep) || nodeCmd.includes('/') ? path.dirname(nodeCmd) : ''
+  const pnpmDir = env.pnpm && env.pnpm.path ? path.dirname(env.pnpm.path) : ''
+  // approve-builds 按包名接收参数（传 name@version 会报 UNKNOWN_PACKAGES）；
+  // 版本是否允许由调用方先用 isBuildAllowed 按精确 包@版本 校验，这里只负责执行。
+  const names = [...new Set(list.map(packageNameOf))]
+  const launch = pnpmLaunchCommand(env, ['approve-builds', ...names])
+  let child
+  try {
+    child = spawn(launch.cmd, launch.args, {
+      cwd: profileDir(),
+      env: withToolchainPath(Object.assign({}, process.env, { DSH_HOME: HOME }), [nodeDir, pnpmDir]),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    return { ok: false, error: '启动 pnpm 失败：' + ((error && error.message) || String(error)) }
+  }
+  return new Promise((resolve) => {
+    const chunks = []
+    let bytes = 0
+    const cap = (d) => {
+      chunks.push(d)
+      bytes += Buffer.byteLength(d)
+      while (bytes > MAX_CLI_OUTPUT_BYTES && chunks.length > 0) {
+        bytes -= Buffer.byteLength(chunks[0])
+        chunks.shift()
+      }
+    }
+    child.stdout.on('data', cap)
+    child.stderr.on('data', cap)
+    const timer = setTimeout(() => { killSpawnTree(child) }, CLI_TIMEOUT_MS)
+    child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: error.message || String(error) }) })
+    child.on('exit', (code) => {
+      clearTimeout(timer)
+      const output = chunks.join('').trimEnd()
+      if (code === 0) resolve({ ok: true, output })
+      else resolve({ ok: false, error: 'pnpm approve-builds 退出码 ' + code + (output ? '：' + output : ''), output })
+    })
+  })
 }
 
 // ---------- 精确版本豁免（把门禁放行交给 dsh 自己做） ----------
@@ -572,6 +766,7 @@ async function installByName(name, opts = {}) {
   if (s.busy) return { ok: false, error: '该插件已有操作正在进行' }
   s.busy = 'installing'
   s.error = ''
+  let installSpec = ''
   try {
     const before = pluginStateOf(readProfileManifest(), pkg)
     if (before.installed && before.bundle && !opts.force) {
@@ -579,11 +774,12 @@ async function installByName(name, opts = {}) {
       return { ok: true, already: true, version: before.version }
     }
     const verified = await verifyNpmPackage(pkg)
+    installSpec = pkg + '@' + verified.version
     log('installing ' + pkg + '@' + verified.version + '（npm 官方源校验通过）…')
     // -w：profile 目录本身是一个 pnpm workspace 根（pnpm-workspace.yaml），
     // 新版本 pnpm 拒绝在 workspace 根加依赖，除非显式 -w/--workspace-root。
     // 24h 观察期由 runCli 统一处理：先按策略默认跑，被整体拒绝时才一次性放行重试。
-    const cli = await runCli(['add', pkg + '@' + verified.version, '-w'])
+    const cli = await runCli(['add', installSpec, '-w'])
     ensureProfileBundle(profileDir(), pkg)
     const after = pluginStateOf(readProfileManifest(), pkg)
     if (!after.installed || !after.bundle) {
@@ -594,7 +790,63 @@ async function installByName(name, opts = {}) {
     s.busy = ''
     return { ok: true, version: after.version, releaseAge: (cli && cli.releaseAge) || null }
   } catch (e) {
-    s.error = (e && e.message) || String(e)
+    let error = e
+    let env = classifyEnvFailure((e && e.output) || (e && e.message) || String(e))
+    // 受管插件可以带 buildAllowlist：第一次 add 被 pnpm 的构建脚本门禁拦住时，
+    // 只自动批准白名单里、且确实被 pnpm 点名的那些 包@版本，然后重试一次。
+    // 不在白名单里的构建脚本一律不自动放行——构建脚本以用户权限执行，不能扩大授权范围。
+    if (env.kind === 'build-approval' && installSpec && Array.isArray(opts.buildAllowlist)) {
+      const builds = Array.isArray(env.builds) ? env.builds : []
+      if (builds.length > 0 && builds.every((spec) => isBuildAllowed(spec, opts.buildAllowlist))) {
+        let approval
+        try { approval = await approveBuilds(builds) }
+        catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
+        if (approval.ok) {
+          const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
+          try {
+            const retry = await runCli(['add', installSpec, '-w'], { timeoutMs: retryTimeoutMs })
+            ensureProfileBundle(profileDir(), pkg)
+            const afterRetry = pluginStateOf(readProfileManifest(), pkg)
+            if (!afterRetry.installed || !afterRetry.bundle) {
+              throw new Error('安装后 profile 未正确记录该插件（dependencies/bundles 缺一）')
+            }
+            noteLastChange(pkg, '已安装 ' + pkg + '@' + afterRetry.version)
+            log('installed ' + pkg + '@' + afterRetry.version + '（已允许构建脚本：' + builds.join('、') + '）')
+            s.busy = ''
+            return { ok: true, version: afterRetry.version, releaseAge: (retry && retry.releaseAge) || null, approvedBuilds: builds }
+          } catch (retryError) {
+            // 真机首启实测：批准之后 pnpm 打完 "Done" 就再也不退出，dsh 的命令行一直挂着。
+            // 到点被我们掐掉时，依赖树其实已经就位 —— 直接按 pnpm 的结果把 bundle 补记上，
+            // 别让用户为了一个「进程没退」再等一整轮、最后还停在半装状态。
+            let recovered = false
+            if (retryError && retryError.timedOut) {
+              try {
+                const stuck = pluginStateOf(readProfileManifest(), pkg)
+                if (stuck.installed) {
+                  ensureProfileBundle(profileDir(), pkg)
+                  const afterStuck = pluginStateOf(readProfileManifest(), pkg)
+                  if (afterStuck.installed && afterStuck.bundle) {
+                    noteLastChange(pkg, '已安装 ' + pkg + '@' + afterStuck.version)
+                    log('installed ' + pkg + '@' + afterStuck.version + '（已允许构建脚本：' + builds.join('、')
+                      + '；dsh 命令行没有退出，已按 pnpm 的结果补记 bundle）')
+                    s.busy = ''
+                    recovered = true
+                    return { ok: true, version: afterStuck.version, releaseAge: null, approvedBuilds: builds, recoveredAfterTimeout: true }
+                  }
+                }
+              } catch { /* 补记失败就落回失败路径：让用户看到真实原因，不编造成功 */ }
+            }
+            if (!recovered) {
+              error = retryError
+              env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
+            }
+          }
+        } else {
+          s.error = ((e && e.message) || String(e)) + '；自动允许构建脚本失败：' + (approval.error || '未知原因')
+        }
+      }
+    }
+    if (!s.error) s.error = (error && error.message) || String(error)
     s.busy = ''
     // 失败也要回读 profile：DSH 存在"依赖已写入、bundle 被门禁拒绝（exit 1）"的路径，
     // 不回读的话卡片只会说「操作失败」，用户看不出这是半装状态、下一步该干什么。
@@ -605,8 +857,7 @@ async function installByName(name, opts = {}) {
       if (partial) s.error += '（依赖已写入 profile 但 bundle 未激活：请卸载后重试，或检查该插件的 bundle 声明）'
     } catch { /* 回读失败不改变原错误 */ }
     log('install failed: ' + pkg + '：' + s.error)
-    const env = classifyEnvFailure((e && e.output) || s.error)
-    return { ok: false, error: s.error, env: env.kind ? env : null, partial }
+    return { ok: false, error: s.error, env: env.kind ? env : null, partial, builds: (env.builds || []) }
   }
 }
 
@@ -669,6 +920,9 @@ module.exports = {
   // 纯函数（测试用）
   pluginStateOf,
   verifyNpmManifestShape,
+  parseIgnoredBuilds,
+  isBuildAllowed,
+  approveBuilds,
   parseVersionGate,
   versionGateFailure,
   pnpmReady,

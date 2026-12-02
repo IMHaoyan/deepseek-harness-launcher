@@ -330,7 +330,7 @@ test('批量安装：每个插件都带 defer，全程不重启（注入桩执�
     pluginInstallAllDone: 0,
     pluginInstallAllCurrent: '',
     pluginInstallAllError: '',
-    broadcastState() {},
+    broadcastState() {}, noteLauncherPhase() {}, markLoadingProgress() {},
     notify() {},
     log() {},
     // profile 写锁：拿到返回 release，拿不到返回 null（批量流程必须占用它，见 main.js 的说明）
@@ -384,7 +384,7 @@ test('批量安装：停服务失败时中止，绝不在别人占着依赖树�
     pluginInstallAllDone: 0,
     pluginInstallAllCurrent: '',
     pluginInstallAllError: '',
-    broadcastState() {},
+    broadcastState() {}, noteLauncherPhase() {}, markLoadingProgress() {},
     notify() {},
     log() {},
     tryBeginProfileOp: () => (() => {}),
@@ -804,7 +804,11 @@ test('一键更新：只停一次服务、全程 defer、全部更新完只重�
   const start = main.indexOf('async function updateAllManagedPlugins() {')
   assert.ok(start > 0, '找不到 updateAllManagedPlugins')
   const end = main.indexOf('\n}\n', main.indexOf('return { ok: restarted, updated, restarted', start)) + 3
-  const src = main.slice(start, end)
+  // 失败原因走真实实现：同一条文案规则不该在测试里抄第二份
+  const helperAt = main.indexOf('function pluginFailureReason(r) {')
+  assert.ok(helperAt > 0, '找不到 pluginFailureReason')
+  const helper = main.slice(helperAt, main.indexOf('\n}\n', helperAt) + 3)
+  const src = helper + '\n' + main.slice(start, end)
 
   let targets = []
   let releaseProfileOp = () => {}
@@ -818,7 +822,7 @@ test('一键更新：只停一次服务、全程 defer、全部更新完只重�
     pluginInstallAllDone: 0,
     pluginInstallAllCurrent: '',
     pluginInstallAllError: '',
-    broadcastState() {},
+    broadcastState() {}, noteLauncherPhase() {}, markLoadingProgress() {},
     log() {},
     notify(_title, msg) { notifies.push(msg) },
     tryBeginProfileOp: () => releaseProfileOp,
@@ -993,7 +997,7 @@ test('默认代装：只装缺失且未被卸载的，一次装完全部只重�
     handleStart: async () => true,
     notePluginEnvFailure: (id, action, info) => { calls.envFailures.push({ id, action, kind: info && info.kind, version: info && info.gate && info.gate.version }) },
     notePluginReleaseAgeRetry: () => {},
-    broadcastState: () => {},
+    broadcastState: () => {}, noteLauncherPhase: () => {}, markLoadingProgress: () => {},
     // 控制台开着时由弹窗提醒（不另发系统通知）；关着时退回系统通知指路
     consoleIsOpen: () => calls.consoleOpen,
   }
@@ -1072,7 +1076,7 @@ test('挂起变更统一走重启：任何插件变更都只提供「立即重�
     Config,
     saveConfig() {},
     log() {},
-    broadcastState() { calls.broadcasts++ },
+    broadcastState() { calls.broadcasts++ }, noteLauncherPhase() {}, markLoadingProgress() {},
     refreshWebUiOnReady: async () => { calls.refresh++ },
     applyPluginChange: async () => { calls.restart++; return true },
     market: { PROFILE_NAME: 'web' },
@@ -1150,7 +1154,7 @@ test('退役插件：注册表摘掉的同时，老用户机器上残留的实�
     applyPluginChange: async (verb, version, spec) => { calls.applied.push(spec && spec.name); return true },
     log: () => {},
     saveConfig: () => {},
-    broadcastState: () => {},
+    broadcastState: () => {}, noteLauncherPhase: () => {}, markLoadingProgress: () => {},
   }
   const names = Object.keys(ctx)
   const api = new Function(...names, fnSrc + '\nreturn { maybeRemoveRetiredPlugins, pendingRetiredPlugins }')(...names.map((k) => ctx[k]))

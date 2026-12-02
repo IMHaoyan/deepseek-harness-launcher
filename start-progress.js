@@ -18,6 +18,7 @@ const LABELS = {
   install: '安装新版本',
   restore: '写回健康检查点',
   reload: '重载配置并重新探测环境',
+  plugins: '安装插件',
 }
 
 // reason 与 ui-src/loading.js 的 TEXTS 键一一对应；表里没有的 reason（offline/failed/blocked/auth）
@@ -27,8 +28,9 @@ const PLANS = {
   restart: ['stop', 'env', 'port', 'spawn', 'ready', 'load'],
   restartManual: ['stop', 'env', 'port', 'spawn', 'ready', 'load'],
   update: ['stop', 'install', 'spawn', 'ready', 'load'],
-  // 插件市场是"先装（控制台里显示进度）→ 再重启服务生效"，说明页只覆盖重启那一段，别虚报安装进度
-  plugin: ['stop', 'spawn', 'ready', 'load'],
+  // 插件是"先停服务 → 装插件 → 再重启生效"：说明页覆盖整段，装的时候停在第 2 步，
+  // 当前在装哪个插件由主进程推 launcherPhase（真实动作，不是猜）。
+  plugin: ['stop', 'plugins', 'spawn', 'ready', 'load'],
   recovery: ['stop', 'restore', 'reload', 'spawn', 'ready', 'load'],
 }
 

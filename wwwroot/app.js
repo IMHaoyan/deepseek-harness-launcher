@@ -2923,7 +2923,8 @@ function renderPluginEnvIssue(info, note) {
   const retry = $('btnPluginEnvRetry');
   if (retry) {
     const n = Number(issue.retryCount) || 0;
-    retry.classList.toggle('hidden', n === 0);
+    // 构建脚本审批不能用普通「重试」：没批准之前 pnpm 会再拒一次，按钮只会让用户白等。
+    retry.classList.toggle('hidden', n === 0 || issue.kind === 'build-approval');
     retry.textContent = n > 1 ? '重试这 ' + n + ' 个插件' : '重试失败的插件';
   }
   // 版本门禁失败：普通"重试"不会变好（DSH 还会照样拒），所以给的是「授权并重试」——
@@ -2931,12 +2932,23 @@ function renderPluginEnvIssue(info, note) {
   const grant = $('btnPluginEnvGrant');
   if (grant) {
     const items = Array.isArray(issue.grants) ? issue.grants : [];
-    grant.classList.toggle('hidden', items.length === 0);
-    grant.textContent = items.length > 1 ? '授权这 ' + items.length + ' 个并重试' : '授权并重试';
-    grant.title = items.length
-      ? '会为这些「插件版本 + dsh 版本」逐个授予精确版本豁免（等价于 dsh plugin allow-version），然后重新安装：\n'
-        + items.map((g) => '· ' + (g.label || g.packageName) + '：' + g.packageName + '@' + g.version + ' on dsh ' + g.dshVersion).join('\n')
-      : '';
+    const builds = Array.isArray(issue.builds) ? issue.builds : [];
+    // 同一个按钮承担两种恢复动作：判据必须与「隐藏普通重试」用的是同一个状态（kind），
+    // 否则提示条可能在只剩 builds 字段时给出一个错误语义的按钮。
+    const isBuildApproval = issue.kind === 'build-approval' && builds.length > 0;
+    grant.classList.toggle('hidden', items.length === 0 && !isBuildApproval);
+    if (isBuildApproval) {
+      grant.textContent = builds.length > 1 ? '允许这 ' + builds.length + ' 个构建脚本并重试' : '允许构建并重试';
+      grant.title = '会先停服务，允许 pnpm 执行这些依赖的安装脚本，然后补装失败的插件并重启服务：\n'
+        + builds.map((spec) => '· ' + spec).join('\n')
+        + '\n\n构建脚本以你的用户权限运行，只允许你信任的依赖。';
+    } else {
+      grant.textContent = items.length > 1 ? '授权这 ' + items.length + ' 个并重试' : '授权并重试';
+      grant.title = items.length
+        ? '会为这些「插件版本 + dsh 版本」逐个授予精确版本豁免（等价于 dsh plugin allow-version），然后重新安装：\n'
+          + items.map((g) => '· ' + (g.label || g.packageName) + '：' + g.packageName + '@' + g.version + ' on dsh ' + g.dshVersion).join('\n')
+        : '';
+    }
   }
 }
 
@@ -2983,9 +2995,18 @@ async function renderPluginGateNotice(notice) {
 $('btnPluginEnvGrant').addEventListener('click', async () => {
   const btn = $('btnPluginEnvGrant');
   const issue = window._pluginEnvIssue || {};
+  const builds = Array.isArray(issue.builds) ? issue.builds : [];
   const items = Array.isArray(issue.grants) ? issue.grants : [];
-  if (!items.length) return;
-  const ok = await confirmDialog({
+  const isBuildApproval = issue.kind === 'build-approval' && builds.length > 0;
+  if (!items.length && !isBuildApproval) return;
+  const ok = await confirmDialog(isBuildApproval ? {
+    title: '允许这些依赖的构建脚本并重试？',
+    body: 'pnpm 拦截了下面这些依赖的安装脚本：\n'
+      + builds.map((spec) => '· ' + spec).join('\n')
+      + '\n\n构建脚本会以你的用户权限运行。允许期间会先停掉 DSH 服务，补装完再启动。'
+      + '只有当这些依赖来自你信任的插件时才允许继续。',
+    confirmText: '允许并重试',
+  } : {
     title: '授权并重试这些插件？',
     body: '会为下面这些「插件版本 + dsh 版本」逐个授予精确版本豁免（等价于 dsh 的 allow-version），然后重新安装：\n'
       + items.map((g) => '· ' + (g.label || g.packageName) + '：' + g.packageName + '@' + g.version + ' on dsh ' + g.dshVersion).join('\n')
@@ -2996,15 +3017,15 @@ $('btnPluginEnvGrant').addEventListener('click', async () => {
   if (!ok) return;
   const old = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '授权中…';
-  const r = await cmd('pluginsGrantEnvFailed');
+  btn.textContent = isBuildApproval ? '允许中…' : '授权中…';
+  const r = await cmd(isBuildApproval ? 'pluginsApproveBuilds' : 'pluginsGrantEnvFailed');
   const fresh = await cmd('pluginsGetState');
   if (fresh) renderPlugins(fresh, true);
   btn.disabled = false;
   btn.textContent = old;
   showConsoleToast(r && r.ok
-    ? '已授权并重新安装，点顶部「立即重启生效」后启用'
-    : ('授权或重试仍有失败：' + ((r && r.error) || '未知原因')));
+    ? (isBuildApproval ? '已允许构建脚本并补装完成，服务已重启生效' : '已授权并重新安装，点顶部「立即重启生效」后启用')
+    : ((isBuildApproval ? '允许或重试仍有失败：' : '授权或重试仍有失败：') + ((r && r.error) || '未知原因')));
 });
 
 // 重试失败项：只跑这批失败的插件，装完仍由顶部「立即重启生效」统一生效

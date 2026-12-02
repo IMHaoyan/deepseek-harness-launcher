@@ -21,8 +21,10 @@ const envDetect = require('../env-detect')
 const envInstall = require('../env-install')
 
 const root = path.resolve(__dirname, '..')
-const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
 const normalizeEol = (s) => s.replace(/\r\n?/g, '\n')
+// 源码统一按 LF 读取：Windows 的 core.autocrlf 检出行是 CRLF，而切片标记都按 '\n' 写，
+// 不归一化就会在本地必挂、在 CI 必过 —— 那是假红，不是回归。
+const read = (rel) => normalizeEol(fs.readFileSync(path.join(root, rel), 'utf8'))
 
 const mainJs = read('main.js')
 const envDetectSrc = read('env-detect.js')

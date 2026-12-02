@@ -72,6 +72,45 @@ test('verifyNpmManifestShape：包名不符/非精确版本/无 bundle 声明 �
   assert.throws(() => market.verifyNpmManifestShape(null, NAME), /invalid/)
 })
 
+test('parseIgnoredBuilds：从 pnpm 输出抠出精确的 包@版本，忽略说明文字', () => {
+  const out = '[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0, esbuild@0.21.5.\n'
+    + 'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.'
+  assert.deepEqual(market.parseIgnoredBuilds(out), ['@dataiku/uv@0.12.0', 'esbuild@0.21.5'])
+  assert.deepEqual(market.parseIgnoredBuilds('nothing here'), [])
+  assert.deepEqual(market.parseIgnoredBuilds(undefined), [])
+})
+
+test('isBuildAllowed：只认精确 包@版本（写成包名等于放行以后所有版本）', () => {
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv@0.12.0']), true)
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv']), false, '不带版本的条目不该命中')
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.13.0', ['@dataiku/uv@0.12.0']), false)
+  assert.equal(market.isBuildAllowed('esbuild@0.21.5', ['@dataiku/uv@0.12.0']), false)
+  assert.equal(market.isBuildAllowed('', ['']), false)
+})
+
+test('approveBuilds：包名/版本形状不对就整批拒绝，不发任何命令', async () => {
+  assert.deepEqual(await market.approveBuilds([]), { ok: false, error: '没有被 pnpm 拦截的构建脚本' })
+  const named = await market.approveBuilds(['pkg name'])
+  assert.equal(named.ok, false)
+  assert.match(named.error, /包名不合法/)
+  const injected = await market.approveBuilds(['@dataiku/uv;calc@0.12.0'])
+  assert.equal(injected.ok, false, '带 shell 元字符的包名必须在入口被拦掉')
+  assert.match(injected.error, /包名不合法/)
+  const range = await market.approveBuilds(['@dataiku/uv@^0.12.0'])
+  assert.equal(range.ok, false)
+  assert.match(range.error, /精确版本/)
+})
+
+test('classifyEnvFailure：build-approval 带上待批准清单，并保留人工批准提示', () => {
+  const info = market.classifyEnvFailure('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0')
+  assert.equal(info.kind, 'build-approval')
+  assert.deepEqual(info.builds, ['@dataiku/uv@0.12.0'])
+  assert.match(info.reason, /@dataiku\/uv@0\.12\.0/)
+  assert.match(info.reason, /pnpm approve-builds/)
+  assert.match(info.reason, /「允许构建并重试」/, '文案要指向界面上真实存在的动作，而不是只教用户敲命令')
+  assert.equal(info.recoverable, false, '构建脚本必须经批准，不能给盲目的普通重试')
+})
+
 test('installed()：HOME 未初始化时不抛错，返回未安装', () => {
   const s = market.installed()
   assert.equal(typeof s, 'object')
@@ -118,7 +157,7 @@ test('pnpm 视图：默认不关策略，只有被 24h 观察期整体拒绝时�
   assert.match(src, /const RELEASE_AGE_OVERRIDE = releaseAge\.RELEASE_AGE_OVERRIDE/, '放行参数从唯一来源取')
   assert.match(src, /require\('\.\/release-age'\)/, '判定要走共享模块，不许再复制一份')
   assert.match(src, /withReleaseAgeOverride\(withReleaseAgeOverride\(list\)\)|withReleaseAgeOverride\(list\)/, '放行参数只用在重试路径上')
-  assert.match(src, /async function runCliOnce\(args\)/, '必须有一个「不注入放行参数」的基础执行器')
+  assert.match(src, /async function runCliOnce\(args, timeoutMs = CLI_TIMEOUT_MS\)/, '必须有一个「不注入放行参数」的基础执行器，并允许按调用点收紧超时')
   assert.match(src, /if \(!releaseAgeViolation\(e && e\.output\)\) throw e/, '只有命中 24h 观察期判定才重试，其它错误原样抛出')
   assert.deepEqual(market.withReleaseAgeOverride(['add', 'pkg@1.0.0', '-w']), ['add', '--config.minimumReleaseAge=0', 'pkg@1.0.0', '-w'])
   assert.deepEqual(market.withReleaseAgeOverride(['remove', 'pkg', '-w']), ['remove', '--config.minimumReleaseAge=0', 'pkg', '-w'])
@@ -175,8 +214,8 @@ test('runCli：默认跑一次；命中判定才放行重试一次；其它错�
   const fs = require('node:fs')
   const path = require('node:path')
   const src = fs.readFileSync(path.join(__dirname, '..', 'market.js'), 'utf8').replace(/\r\n?/gu, '\n')
-  const start = src.indexOf('async function runCli(args) {')
-  const end = src.indexOf('\n}\n', src.indexOf('async function runCli(args) {')) + 3
+  const start = src.indexOf('async function runCli(args, opts = {}) {')
+  const end = src.indexOf('\n}\n', src.indexOf('async function runCli(args, opts = {}) {')) + 3
   assert.ok(start > 0 && end > start, '找不到 runCli')
   const fnSrc = src.slice(start, end)
 
@@ -184,11 +223,13 @@ test('runCli：默认跑一次；命中判定才放行重试一次；其它错�
     const calls = []
     const ctx = {
       log: () => {},
+      CLI_TIMEOUT_MS: 15 * 60 * 1000,
       withReleaseAgeOverride: market.withReleaseAgeOverride,
       releaseAgeViolation: market.releaseAgeViolation,
       parseReleaseAgeEntries: market.parseReleaseAgeEntries,
-      runCliOnce: async (args) => {
+      runCliOnce: async (args, timeoutMs) => {
         calls.push(args.slice())
+        assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, '每次执行都要带一个真实的上限（默认 15 分钟）')
         const r = behaviour(args, calls.length)
         if (r instanceof Error) throw r
         return r

@@ -22,7 +22,8 @@ test('pending build approval is actionable and is not offered a blind retry', ()
   assert.match(info.reason, /pnpm approve-builds/)
   const agg = loadAggregator()
   agg.notePluginEnvFailure('usage-billing', 'install', info)
-  assert.deepEqual(agg.issue().retry, [])
+  // 构建审批的 retry 只供「允许构建并重试」使用；普通重试按钮在渲染层按 kind 隐藏。
+  assert.deepEqual(agg.issue().retry.map((x) => x.id), ['usage-billing'])
 })
 
 const AGE_OUTPUT = '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 2 lockfile entries failed verification:\n'
@@ -44,7 +45,9 @@ function loadAggregator(overrides = {}) {
   const start = main.indexOf('let pluginEnvIssue = null')
   const retryAt = main.indexOf('async function retryPluginEnvFailures() {')
   assert.ok(start > 0 && retryAt > start, '找不到插件环境级故障聚合实现')
-  const end = main.indexOf('\n}\n', main.indexOf('async function grantAndRetryPluginEnvFailures() {')) + 3
+  const approveAt = main.indexOf('async function approveAndRetryPluginEnvFailures() {')
+  assert.ok(approveAt > 0, '找不到构建脚本允许并重试实现')
+  const end = main.indexOf('\n}\n', approveAt) + 3
   const ctx = {
     MANAGED_NPM_PLUGINS: [
       { id: 'usage-billing', name: '用量与计费', npm: '@kenz1117/dsh-ui-usage-billing' },
@@ -57,11 +60,21 @@ function loadAggregator(overrides = {}) {
     pluginInventory: require('../plugin-inventory'),
     runManagedPluginAction: async () => ({ ok: true }),
     broadcastState: () => {},
+    // 「允许构建脚本并重试」会停服再起：这些是它真实依赖的进程级动作，注入最简桩。
+    pluginInstallAllRunning: false,
+    recommendedAutoInstalling: false,
+    stopServiceForPluginChange: async () => ({ ok: true }),
+    handleStart: async () => true,
+    clearPendingPluginRestart: () => {},
+    clearPluginReceipts: () => {},
+    invalidatePluginInventory: () => {},
+    pluginSetup: { error: '' },
+    log: () => {},
     ...overrides,
   }
   const names = Object.keys(ctx)
   const body = main.slice(start, end)
-    + '\nreturn { pluginDisplayName, notePluginEnvFailure, clearPluginEnvFailure, notePluginReleaseAgeRetry, retryPluginEnvFailures, grantAndRetryPluginEnvFailures, issue: () => pluginEnvIssue, note: () => pluginEnvNote }'
+    + '\nreturn { pluginDisplayName, notePluginEnvFailure, clearPluginEnvFailure, notePluginReleaseAgeRetry, retryPluginEnvFailures, grantAndRetryPluginEnvFailures, approveAndRetryPluginEnvFailures, pluginSetup, issue: () => pluginEnvIssue, note: () => pluginEnvNote }'
   return new Function(...names, body)(...names.map((k) => ctx[k]))
 }
 
@@ -180,6 +193,63 @@ test('授权并重试：沿用原动作 + grantExemption + defer，失败原样�
     '授权重试必须带 grantExemption，并走 defer（不逐项重启服务）')
 })
 
+test('允许构建脚本并重试：停服 → 批准 → 补装 → 重启，绝不停在停止状态', async () => {
+  let approved = null
+  const calls = []
+  const agg = loadAggregator({
+    market: {
+      ...market,
+      approveBuilds: async (builds) => { approved = builds.slice(); calls.push('approve'); return { ok: true } },
+    },
+    stopServiceForPluginChange: async () => { calls.push('stop'); return { ok: true } },
+    handleStart: async () => { calls.push('start'); return true },
+    clearPendingPluginRestart: () => calls.push('clearPending'),
+    clearPluginReceipts: () => calls.push('clearReceipts'),
+    pluginSetup: { error: '旧的安装错误' },
+    runManagedPluginAction: async (id, action, opts) => {
+      calls.push('retry:' + id)
+      assert.equal(!!(opts && opts.defer), true, '补装走 defer：由这一次重启统一生效')
+      return { ok: true }
+    },
+  })
+  const info = market.classifyEnvFailure('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0')
+  agg.notePluginEnvFailure('usage-billing', 'install', info)
+  const issue = agg.issue()
+  assert.deepEqual(issue.builds, ['@dataiku/uv@0.12.0'])
+  assert.deepEqual(issue.retry.map((x) => x.id), ['usage-billing'], '允许后要能重试失败项')
+  const r = await agg.approveAndRetryPluginEnvFailures()
+  assert.deepEqual(r, { ok: true, approved: 1, retried: 1 })
+  assert.deepEqual(approved, ['@dataiku/uv@0.12.0'])
+  // invalidatePluginInventory 是切片里的真实实现（在聚合块之前），不在这里断言；
+  // 这里要守的是：先停服、再批准、再补装、最后一定把服务叫回来。
+  assert.deepEqual(calls, ['stop', 'approve', 'retry:usage-billing', 'start', 'clearPending', 'clearReceipts'],
+    'approve-builds 会真的执行安装脚本，必须先停服，且结束后必须把服务叫回来')
+  assert.equal(agg.pluginSetup.error, '', '这一批修好后，首启向导不该再被同一条错误卡住')
+})
+
+test('允许构建脚本：停服失败就一个都别批准（半执行比不执行更难收场）', async () => {
+  const calls = []
+  const agg = loadAggregator({
+    market: { ...market, approveBuilds: async () => { calls.push('approve'); return { ok: true } } },
+    stopServiceForPluginChange: async () => ({ ok: false, error: '服务正在停止中，请稍候重试' }),
+    handleStart: async () => { calls.push('start'); return true },
+    runManagedPluginAction: async () => { calls.push('retry'); return { ok: true } },
+  })
+  agg.notePluginEnvFailure('usage-billing', 'install', market.classifyEnvFailure('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0'))
+  assert.deepEqual(await agg.approveAndRetryPluginEnvFailures(), { ok: false, error: '服务正在停止中，请稍候重试' })
+  assert.deepEqual(calls, [], '没停稳服务就不能批准、也不能补装')
+})
+
+test('待批准清单跨多次失败累加，不会被后一次的空列表覆盖掉', () => {
+  const agg = loadAggregator()
+  agg.notePluginEnvFailure('usage-billing', 'install',
+    market.classifyEnvFailure('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0, esbuild@0.21.5'))
+  agg.notePluginEnvFailure('rename-me', 'install',
+    { kind: 'build-approval', title: 't', reason: 'r', builds: ['@dataiku/uv@0.12.0'], recoverable: false })
+  assert.deepEqual(agg.issue().builds, ['@dataiku/uv@0.12.0', 'esbuild@0.21.5'], '同一批里重复项去重、新项追加')
+  assert.deepEqual(agg.issue().names, ['用量与计费', '另一个插件'])
+})
+
 test('归类换挡：门禁与 24h 观察期不混成一条；成功一次就把授权项摘掉', () => {
   const agg = loadAggregator()
   agg.notePluginEnvFailure('skills-manager', 'update', market.classifyEnvFailure(GATE_OUTPUT))
@@ -202,7 +272,9 @@ test('主进程接线：状态下发、动作记账、IPC 命令齐全', () => {
   // 命令必须存在；插件操作统一走 profile 写锁（withProfileOp），所以匹配的是包了一层的形态
   assert.match(main, /case 'pluginsRetryEnvFailed': return JSON\.stringify\(await withProfileOp\([^)]*\(\) => retryPluginEnvFailures\(\)\)\)/, '应有重试失败项的命令')
   assert.match(main, /case 'pluginsGrantEnvFailed': return JSON\.stringify\(await withProfileOp\([^)]*\(\) => grantAndRetryPluginEnvFailures\(\)\)\)/, '应有「授权并重试」的命令')
+  assert.match(main, /case 'pluginsApproveBuilds': return JSON\.stringify\(await withProfileOp\([^)]*\(\) => approveAndRetryPluginEnvFailures\(\)\)\)/, '应有「允许构建并重试」的命令')
   assert.match(main, /grants: \(pluginEnvIssue\.grants \|\| \[\]\)\.map\(/, 'stateJson 要下发可授权的 包@版本 清单')
+  assert.match(main, /builds: \(pluginEnvIssue\.builds \|\| \[\]\)\.slice\(\)/, 'stateJson 要下发待批准的构建脚本清单')
   assert.match(main, /pluginDisplayName\(id\)/, '提示条里的插件名应走统一取名')
 })
 
@@ -219,8 +291,9 @@ test('控制台接线：提示条结构、渲染、重试与「知道了」都�
   assert.match(app, /function renderPluginEnvIssue\(info, note\)/, '应有提示条渲染器')
   assert.match(app, /renderPluginEnvIssue\(state\.pluginEnvIssue, state\.pluginEnvNote\)/, '状态推送应驱动提示条')
   assert.match(app, /cmd\('pluginsRetryEnvFailed'\)/, '重试按钮应走真实命令')
-  assert.match(app, /cmd\('pluginsGrantEnvFailed'\)/, '授权按钮应走真实命令')
-  assert.match(app, /confirmDialog\(\{\n\s+title: '授权并重试这些插件？'/, '授权前必须显式确认一次（风险接受不能静默）')
+  assert.match(app, /pluginsGrantEnvFailed/, '授权按钮应走真实命令')
+  assert.match(app, /pluginsApproveBuilds/, '构建审批按钮应走真实命令')
+  assert.match(app, /title: '授权并重试这些插件？'/, '授权前必须显式确认一次（风险接受不能静默）')
   assert.match(app, /window\._pluginEnvDismissedAt === issue\.at/, '「知道了」按这条故障记，不吞掉下一次失败')
   assert.match(app, /envNote\.split\('；'\)\[0\]/, '环境提示只占概览行后缀，全文退到 tooltip')
   assert.match(css, /\.plugin-env-bar \{/, '提示条应有样式')
