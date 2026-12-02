@@ -126,6 +126,31 @@ for (const all of [false, true]) test(all ? '全失败：只恢复基础服务�
   if (!all) assert.doesNotMatch(calls.applied[0].spec.name, /推荐A/, '失败项不能进入已安装通知')
 })
 
+test('构建脚本审批失败：停在第一个插件，只解释一次，并把待批准清单交给后续重试', async () => {
+  const { api, calls } = harness({ install: async (npm) => {
+    if (npm === 'pkg-a') {
+      return {
+        ok: false,
+        error: 'dsh plugin 退出码 1：…（中略）…',
+        env: {
+          kind: 'build-approval',
+          title: '插件依赖的安装脚本等待批准',
+          reason: 'pnpm 已阻止尚未批准的依赖构建脚本（@dataiku/uv@0.12.0）；请在 profile 目录运行 pnpm approve-builds',
+          builds: ['@dataiku/uv@0.12.0'],
+        },
+      }
+    }
+    return { ok: true, version: '1.0.0' }
+  } })
+  await api.maybeAutoInstallRecommendedPlugins()
+  assert.deepEqual(calls.installs, ['dshmarket', 'pkg-a'], '构建审批失败后不应继续安装后面的插件')
+  assert.match(api.pluginSetup.error, /插件依赖的安装脚本等待批准/)
+  assert.match(api.pluginSetup.error, /@dataiku\/uv@0\.12\.0/)
+  assert.equal(api.pluginSetup.buildApproval.plugin, '推荐A')
+  assert.deepEqual(api.pluginSetup.buildApproval.builds, ['@dataiku/uv@0.12.0'])
+  assert.equal(calls.stops, 1, '整批只停一次服务')
+})
+
 test('停服后记账异常仍恢复服务并释放锁', async () => {
   const { api, calls } = harness({ clearThrows: true })
   await api.maybeAutoInstallRecommendedPlugins()

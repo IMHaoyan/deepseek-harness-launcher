@@ -72,6 +72,30 @@ test('verifyNpmManifestShape：包名不符/非精确版本/无 bundle 声明 �
   assert.throws(() => market.verifyNpmManifestShape(null, NAME), /invalid/)
 })
 
+test('parseIgnoredBuilds：从 pnpm 输出抠出精确的 包@版本，忽略说明文字', () => {
+  const out = '[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0, esbuild@0.21.5.\n'
+    + 'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.'
+  assert.deepEqual(market.parseIgnoredBuilds(out), ['@dataiku/uv@0.12.0', 'esbuild@0.21.5'])
+  assert.deepEqual(market.parseIgnoredBuilds('nothing here'), [])
+  assert.deepEqual(market.parseIgnoredBuilds(undefined), [])
+})
+
+test('isBuildAllowed：名字或精确 包@版本 都可以匹配，不在白名单的不放行', () => {
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv']), true)
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv@0.12.0']), true)
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.13.0', ['@dataiku/uv@0.12.0']), false)
+  assert.equal(market.isBuildAllowed('esbuild@0.21.5', ['@dataiku/uv']), false)
+})
+
+test('classifyEnvFailure：build-approval 带上待批准清单，并保留人工批准提示', () => {
+  const info = market.classifyEnvFailure('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0')
+  assert.equal(info.kind, 'build-approval')
+  assert.deepEqual(info.builds, ['@dataiku/uv@0.12.0'])
+  assert.match(info.reason, /@dataiku\/uv@0\.12\.0/)
+  assert.match(info.reason, /pnpm approve-builds/)
+  assert.equal(info.recoverable, false, '构建脚本必须经批准，不能给盲目的普通重试')
+})
+
 test('installed()：HOME 未初始化时不抛错，返回未安装', () => {
   const s = market.installed()
   assert.equal(typeof s, 'object')

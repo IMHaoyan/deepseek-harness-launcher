@@ -127,6 +127,46 @@ function bundlesOf(manifest) {
   return Array.isArray(profile.bundles) && profile.bundles.every((b) => typeof b === 'string') ? profile.bundles : []
 }
 
+/**
+ * 从 pnpm 的 `Ignored build scripts:` 行里抠出精确的 包@版本 列表。
+ *
+ * pnpm 11 的这行可能一次列多个（逗号分隔），末尾还会带句号；DSHL 不能用
+ * output.slice(-N) 去猜，因为真正的错误码经常排在进度条前面。
+ * 只接受 npm 包名形状，避免把说明文字当包名传给 pnpm approve-builds。
+ */
+function parseIgnoredBuilds(output) {
+  const text = String(output == null ? '' : output)
+  const out = []
+  const PACKAGE = String.raw`(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[^\s,，]+)?`
+  const re = new RegExp(String.raw`Ignored build scripts:\s*([^\n]+)`, 'gu')
+  let match = re.exec(text)
+  while (match !== null) {
+    for (const raw of match[1].split(/[,，]/u)) {
+      const spec = raw.trim().replace(/[.。;；]+$/u, '')
+      if (!spec || !new RegExp('^' + PACKAGE + '$', 'u').test(spec)) continue
+      if (!out.includes(spec)) out.push(spec)
+    }
+    match = re.exec(text)
+  }
+  return out
+}
+
+/** 包名（去掉 @version，保留 scope 的 @）。 */
+function packageNameOf(spec) {
+  const value = String(spec || '')
+  const at = value.lastIndexOf('@')
+  return at > 0 ? value.slice(0, at) : value
+}
+
+/** 一个被 pnpm 拦截的构建项是否在受管白名单里（名字或精确 包@版本 均可）。 */
+function isBuildAllowed(spec, allowlist) {
+  const name = packageNameOf(spec)
+  return (Array.isArray(allowlist) ? allowlist : []).some((entry) => {
+    const value = String(entry || '').trim()
+    return value !== '' && (value === spec || value === name)
+  })
+}
+
 /** 纯函数：从 profile manifest 判定插件是否已安装并启用。 */
 function pluginStateOf(manifest, name = PLUGIN_NAME) {
   if (!manifest || typeof manifest !== 'object') return { installed: false, version: '', bundle: false }
@@ -394,12 +434,15 @@ function classifyEnvFailure(output) {
   const gate = parseVersionGate(text)
   if (gate) return versionGateFailure(gate)
   if (/ERR_PNPM_IGNORED_BUILDS|Ignored build scripts:/u.test(text)) {
+    const builds = parseIgnoredBuilds(text)
+    const named = builds.length ? '（' + builds.join('、') + '）' : ''
     return {
       kind: 'build-approval',
       title: '插件依赖的安装脚本等待批准',
-      reason: 'pnpm 已阻止尚未批准的依赖构建脚本；请在 ' + profileDir()
+      reason: 'pnpm 已阻止尚未批准的依赖构建脚本' + named + '；请在 ' + profileDir()
         + ' 目录运行 pnpm approve-builds，仅批准你信任的依赖，然后回到这里重试安装。'
         + '详情见日志中的 Ignored build scripts 列表。普通重试不会自动批准脚本。',
+      builds,
       entries: [], recoversAt: '', recoverable: false,
     }
   }
@@ -529,6 +572,66 @@ async function runCli(args) {
   }
 }
 
+/**
+ * 用 pnpm 自己的 approve-builds 批准并执行一批精确的依赖构建脚本。
+ *
+ * 为什么不让调用方直接写 pnpm-workspace.yaml：pnpm 11 的 allowBuilds 还参与
+ * modulesFile 的持久化与后续安装的校验，交给 pnpm 写能保证格式、版本键和“批准即执行”
+ * 的语义一致；DSHL 只负责把用户/白名单给出的 包@版本 原样递过去。
+ *
+ * 调用前提：DSH 服务已停（pnpm 要改 profile 依赖树），且这些包已经在 node_modules 里
+ * （第一次 add 失败后 pnpm 已经把包放进去，此时 approve-builds 才会看到 pending 项）。
+ */
+async function approveBuilds(specs) {
+  const list = [...new Set((Array.isArray(specs) ? specs : [])
+    .map((spec) => String(spec || '').trim())
+    .filter((spec) => spec !== ''))]
+  if (list.length === 0) return { ok: false, error: '没有被 pnpm 拦截的构建脚本' }
+  // pnpm approve-builds 按包名接收参数（传 name@version 会报 UNKNOWN_PACKAGES）；
+  // 版本是否允许由调用方先用 isBuildAllowed 按精确 包@版本 校验，这里只负责执行。
+  const names = [...new Set(list.map(packageNameOf))]
+  if (!envDetect) throw new Error('market: envDetect 未初始化')
+  const env = await envDetect.detectEnv(false)
+  if (!env || !env.plan) throw new Error('运行环境未就绪，无法批准构建脚本')
+  if (!pnpmReady(env)) {
+    const detail = env.pnpm ? (env.pnpm.detail || '未就绪') : '未检测到 pnpm'
+    throw new Error('pnpm 未就绪：' + detail + '。请先在运行环境页安装/修复 pnpm。')
+  }
+  const { nodeCmd } = env.plan
+  const nodeDir = nodeCmd.includes(path.sep) || nodeCmd.includes('/') ? path.dirname(nodeCmd) : ''
+  const pnpmDir = env.pnpm && env.pnpm.path ? path.dirname(env.pnpm.path) : ''
+  const child = spawn(env.pnpm.path, ['approve-builds', ...names], {
+    cwd: profileDir(),
+    env: withToolchainPath(Object.assign({}, process.env, { DSH_HOME: HOME }), [nodeDir, pnpmDir]),
+    windowsHide: true,
+    // Windows 的 pnpm 是 .cmd 包装脚本；shell:true 让 cmd 正确解析它。
+    shell: process.platform === 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  return new Promise((resolve) => {
+    const chunks = []
+    let bytes = 0
+    const cap = (d) => {
+      chunks.push(d)
+      bytes += Buffer.byteLength(d)
+      while (bytes > MAX_CLI_OUTPUT_BYTES && chunks.length > 0) {
+        bytes -= Buffer.byteLength(chunks[0])
+        chunks.shift()
+      }
+    }
+    child.stdout.on('data', cap)
+    child.stderr.on('data', cap)
+    const timer = setTimeout(() => { try { child.kill() } catch { /* noop */ } }, CLI_TIMEOUT_MS)
+    child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: error.message || String(error) }) })
+    child.on('exit', (code) => {
+      clearTimeout(timer)
+      const output = chunks.join('').trimEnd()
+      if (code === 0) resolve({ ok: true, output })
+      else resolve({ ok: false, error: 'pnpm approve-builds 退出码 ' + code + (output ? '：' + output : ''), output })
+    })
+  })
+}
+
 // ---------- 精确版本豁免（把门禁放行交给 dsh 自己做） ----------
 
 /**
@@ -572,6 +675,7 @@ async function installByName(name, opts = {}) {
   if (s.busy) return { ok: false, error: '该插件已有操作正在进行' }
   s.busy = 'installing'
   s.error = ''
+  let installSpec = ''
   try {
     const before = pluginStateOf(readProfileManifest(), pkg)
     if (before.installed && before.bundle && !opts.force) {
@@ -579,11 +683,12 @@ async function installByName(name, opts = {}) {
       return { ok: true, already: true, version: before.version }
     }
     const verified = await verifyNpmPackage(pkg)
+    installSpec = pkg + '@' + verified.version
     log('installing ' + pkg + '@' + verified.version + '（npm 官方源校验通过）…')
     // -w：profile 目录本身是一个 pnpm workspace 根（pnpm-workspace.yaml），
     // 新版本 pnpm 拒绝在 workspace 根加依赖，除非显式 -w/--workspace-root。
     // 24h 观察期由 runCli 统一处理：先按策略默认跑，被整体拒绝时才一次性放行重试。
-    const cli = await runCli(['add', pkg + '@' + verified.version, '-w'])
+    const cli = await runCli(['add', installSpec, '-w'])
     ensureProfileBundle(profileDir(), pkg)
     const after = pluginStateOf(readProfileManifest(), pkg)
     if (!after.installed || !after.bundle) {
@@ -594,7 +699,39 @@ async function installByName(name, opts = {}) {
     s.busy = ''
     return { ok: true, version: after.version, releaseAge: (cli && cli.releaseAge) || null }
   } catch (e) {
-    s.error = (e && e.message) || String(e)
+    let error = e
+    let env = classifyEnvFailure((e && e.output) || (e && e.message) || String(e))
+    // 受管插件可以带 buildAllowlist：第一次 add 被 pnpm 的构建脚本门禁拦住时，
+    // 只自动批准白名单里、且确实被 pnpm 点名的那些 包@版本，然后重试一次。
+    // 不在白名单里的构建脚本一律不自动放行——构建脚本以用户权限执行，不能扩大授权范围。
+    if (env.kind === 'build-approval' && installSpec && Array.isArray(opts.buildAllowlist)) {
+      const builds = Array.isArray(env.builds) ? env.builds : []
+      if (builds.length > 0 && builds.every((spec) => isBuildAllowed(spec, opts.buildAllowlist))) {
+        let approval
+        try { approval = await approveBuilds(builds) }
+        catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
+        if (approval.ok) {
+          try {
+            const retry = await runCli(['add', installSpec, '-w'])
+            ensureProfileBundle(profileDir(), pkg)
+            const afterRetry = pluginStateOf(readProfileManifest(), pkg)
+            if (!afterRetry.installed || !afterRetry.bundle) {
+              throw new Error('安装后 profile 未正确记录该插件（dependencies/bundles 缺一）')
+            }
+            noteLastChange(pkg, '已安装 ' + pkg + '@' + afterRetry.version)
+            log('installed ' + pkg + '@' + afterRetry.version + '（已允许构建脚本：' + builds.join('、') + '）')
+            s.busy = ''
+            return { ok: true, version: afterRetry.version, releaseAge: (retry && retry.releaseAge) || null, approvedBuilds: builds }
+          } catch (retryError) {
+            error = retryError
+            env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
+          }
+        } else {
+          s.error = ((e && e.message) || String(e)) + '；自动允许构建脚本失败：' + (approval.error || '未知原因')
+        }
+      }
+    }
+    if (!s.error) s.error = (error && error.message) || String(error)
     s.busy = ''
     // 失败也要回读 profile：DSH 存在"依赖已写入、bundle 被门禁拒绝（exit 1）"的路径，
     // 不回读的话卡片只会说「操作失败」，用户看不出这是半装状态、下一步该干什么。
@@ -605,8 +742,7 @@ async function installByName(name, opts = {}) {
       if (partial) s.error += '（依赖已写入 profile 但 bundle 未激活：请卸载后重试，或检查该插件的 bundle 声明）'
     } catch { /* 回读失败不改变原错误 */ }
     log('install failed: ' + pkg + '：' + s.error)
-    const env = classifyEnvFailure((e && e.output) || s.error)
-    return { ok: false, error: s.error, env: env.kind ? env : null, partial }
+    return { ok: false, error: s.error, env: env.kind ? env : null, partial, builds: (env.builds || []) }
   }
 }
 
@@ -669,6 +805,9 @@ module.exports = {
   // 纯函数（测试用）
   pluginStateOf,
   verifyNpmManifestShape,
+  parseIgnoredBuilds,
+  isBuildAllowed,
+  approveBuilds,
   parseVersionGate,
   versionGateFailure,
   pnpmReady,

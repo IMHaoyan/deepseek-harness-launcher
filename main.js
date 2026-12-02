@@ -1401,7 +1401,7 @@ async function maybeMigrateBridgePayloadInstall() {
   }
   log('bridge: 检测到旧版随包 payload 安装（' + cur.spec + '），迁移到 npm 版本 …')
   try {
-    const upgraded = await market.installByName(BRIDGE_PLUGIN, { force: true })
+    const upgraded = await market.installByName(BRIDGE_PLUGIN, { force: true, buildAllowlist: ['@dataiku/uv@0.12.0'] })
     if (!upgraded.ok) {
       log('bridge: 迁移到 npm 版本失败（下次启动重试）：' + (upgraded.error || '未知原因'))
       return false
@@ -4019,6 +4019,10 @@ const MANAGED_NPM_PLUGINS = [
     npm: '@agents-anywhere/dsh-bridge-next',
     name: '手机连接',
     autoInstall: true,
+    // 手机连接会带进 @dataiku/uv@0.12.0；它的 postinstall 只是把
+    // @dataiku/uv-win32-x64 里的 uv.exe 复制到包目录，不联网。pnpm 11
+    // 默认把依赖的安装脚本当任意代码拦截，这里只对 DSHL 审核过的精确版本预授权。
+    buildAllowlist: ['@dataiku/uv@0.12.0'],
     subtitle: 'DSH Bridge Next · 远程连接',
     description: '在 DSH 设置页提供「手机连接」分区，支持手机扫码、云端登录和本机会话管理。',
     icon: '📱',
@@ -5015,7 +5019,9 @@ function notePluginEnvFailure(id, action, info) {
   const grants = same ? (pluginEnvIssue.grants || []).slice() : []
   if (label && !names.includes(label)) names.push(label)
   // 不可重试的原因（如 pnpm 未就绪）不给「重试」按钮：按钮必须对应真实可用的动作。
-  if (info.recoverable !== false && id && !retry.some((x) => x.id === id)) {
+  // 构建脚本审批虽然不能“盲目重试”，但允许后要能重试这一批，所以保留 retry 记录；
+  // 界面按 kind==='build-approval' 隐藏普通重试按钮、只显示「允许构建并重试」。
+  if ((info.recoverable !== false || info.kind === 'build-approval') && id && !retry.some((x) => x.id === id)) {
     retry.push({ id: String(id), action: String(action || ''), label })
   }
   // 版本门禁失败给的是「授权并重试」：授权记录按 包@版本 一条一条走（dsh 的账本就是这个粒度），
@@ -5103,6 +5109,29 @@ async function grantAndRetryPluginEnvFailures() {
   broadcastState()
   if (failed.length) return { ok: false, error: failed.join('；'), failed: failed.length }
   return { ok: true, granted: items.length }
+}
+
+/**
+ * 「允许构建脚本并重试」：只允许 pnpm 点名、且当前聚合项里记录的那几个 包@版本，
+ * 然后重试同一批失败的插件。普通「重试」不能代替这一步——没批准之前 pnpm 会再拒一次。
+ */
+async function approveAndRetryPluginEnvFailures() {
+  const issue = pluginEnvIssue
+  const builds = (issue && Array.isArray(issue.builds)) ? issue.builds : []
+  if (!builds.length) return { ok: false, error: '没有待允许的构建脚本' }
+  const approval = await market.approveBuilds(builds)
+  if (!approval.ok) return { ok: false, error: '允许构建脚本失败：' + (approval.error || '未知原因') }
+  const items = (issue.retry || []).slice()
+  const failed = []
+  for (const item of items) {
+    let r
+    try { r = await runManagedPluginAction(item.id, item.action, { defer: true }) }
+    catch (e) { r = { ok: false, error: (e && e.message) || String(e) } }
+    if (!r || !r.ok) failed.push(item.label + '：' + ((r && r.error) || '未知原因'))
+  }
+  broadcastState()
+  if (failed.length) return { ok: false, error: failed.join('；'), failed: failed.length }
+  return { ok: true, approved: builds.length, retried: items.length }
 }
 
 /** 拉取 npm 官方源上的最新版本号；失败返回空串（卡片退化为「已安装」，不显示误导性状态）。 */
@@ -5380,7 +5409,7 @@ const pluginSetup = { running: false, completed: false, current: '', done: 0, to
 function pluginSetupPlugins() {
   return [{ id: 'dshmarket', name: '插件市场', npm: market.PLUGIN_NAME, description: '发现与管理更多 DSH 插件。' },
     ...MANAGED_NPM_PLUGINS.filter((d) => d.autoInstall)]
-    .map(({ id, name, npm, description }) => ({ id, name, npm, description }))
+    .map(({ id, name, npm, description, buildAllowlist }) => ({ id, name, npm, description, buildAllowlist }))
 }
 
 /** 用户亲手卸载过、因此不该在预装选择里默认勾上的 id（只算预装清单里的）。 */
@@ -5536,6 +5565,7 @@ async function maybeAutoInstallRecommendedPlugins() {
 async function runAutoInstallPlugins() {
   if (SELF_TEST || Config.pluginSetupChoice === 'pending' || Config.pluginSetupChoice === 'skip') return
   if (recommendedAutoInstalling || pluginInstallAllRunning) return
+  if (pluginSetup.buildApproval) delete pluginSetup.buildApproval // 新一轮重新判断，旧批次的待批准项不能留着
   const ver = app.getVersion()
   const marketPending = Config.pluginMarketAutoTryVersion !== ver && !Config.pluginMarketDeclined && pluginSetupSelected('dshmarket')
     && !market.getState(market.PLUGIN_NAME).installed
@@ -5636,15 +5666,31 @@ async function runAutoInstallPlugins() {
       pluginSetup.current = d.name
       broadcastState()
       let r
-      try { r = await market.installByName(d.npm) }
+      try { r = await market.installByName(d.npm, { buildAllowlist: d.buildAllowlist }) }
       catch (error) { r = { ok: false, error: error.message || String(error) } }
       if (r && r.ok) {
         installed.push(d.name + (r.version ? '@' + r.version : ''))
         clearPluginEnvFailure(d.id)
         notePluginReleaseAgeRetry(r.releaseAge)
       } else {
-        failed.push(d.name + '：' + ((r && r.error) || '未知原因'))
-        notePluginEnvFailure(d.id, 'install', (r && r.env) || market.classifyEnvFailure(String((r && r.error) || '')))
+        const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
+        // 环境级错误优先用归类后的中文原因：全批一起失败时，「所有插件都报 dsh plugin
+        // 退出码 1」会让首次安装的用户以为六个插件都坏了；真正原因往往只有一个。
+        const reason = env && env.kind
+          ? ((env.title ? env.title + '：' : '') + (env.reason || ''))
+          : ((r && r.error) || '未知原因')
+        failed.push(d.name + '：' + reason)
+        notePluginEnvFailure(d.id, 'install', env)
+        // 构建脚本审批是全局门禁：第一个插件撞上后，后面的插件会重放同一棵依赖树、
+        // 报同一份错。停在第一个，让用户看到一条原因即可；允许后由「重试失败的插件」
+        // 统一补装其余项。
+        if (env && env.kind === 'build-approval') {
+          pluginSetup.buildApproval = { plugin: d.name, builds: Array.isArray(env.builds) ? env.builds : [] }
+          pluginSetup.current = ''
+          pluginSetup.done++
+          broadcastState()
+          break
+        }
       }
       pluginSetup.done++
       broadcastState()
@@ -5839,7 +5885,7 @@ async function runNpmPluginAction(descriptor, action, opts = {}) {
       const granted = await grantVersionExemptionFor(descriptor.npm)
       if (!granted.ok) return granted
     }
-    const r = await market.installByName(descriptor.npm, { force: true })
+    const r = await market.installByName(descriptor.npm, { force: true, buildAllowlist: descriptor.buildAllowlist })
     if (!r.ok) return r
     const afterRows = pluginSwitch.rowIdsForPackage(descriptor.npm)
     const afterCarriers = pluginSwitch.carrierDisableIds(descriptor.npm)
@@ -8191,6 +8237,8 @@ function stateJson() {
         recoversAt: pluginEnvIssue.recoversAt,
         names: pluginEnvIssue.names,
         retryCount: (pluginEnvIssue.retry || []).length,
+        // 构建脚本审批：给「允许构建并重试」用的精确 包@版本 清单
+        builds: (pluginEnvIssue.builds || []).slice(),
         // 版本门禁失败：给「授权并重试」用的精确 包@版本 清单（含 dsh 版本，界面据此说清作用范围）
         grants: (pluginEnvIssue.grants || []).map((g) => ({
           packageName: g.packageName,
@@ -9240,6 +9288,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         case 'pluginsRetryEnvFailed': return JSON.stringify(await withProfileOp('重试失败的插件', () => retryPluginEnvFailures()))
         case 'pluginsAckGateNotice': return JSON.stringify(ackPluginGateNotice())
         case 'pluginsGrantEnvFailed': return JSON.stringify(await withProfileOp('授权并重试失败的插件', () => grantAndRetryPluginEnvFailures()))
+        case 'pluginsApproveBuilds': return JSON.stringify(await withProfileOp('允许构建脚本并重试', () => approveAndRetryPluginEnvFailures()))
         case 'openDshDir': { // 源码形态"手动更新"：打开源码仓库目录
           const dir = envReport && envReport.dsh && envReport.dsh.dir
           if (dir) {
