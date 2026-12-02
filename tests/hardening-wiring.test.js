@@ -104,7 +104,7 @@ test('插件安装半装状态：失败分支回读 profile，给出"依赖已�
   const market = fs.readFileSync(path.join(root, 'market.js'), 'utf8')
   assert.match(market, /partial = after\.installed && !after\.bundle/)
   assert.match(market, /依赖已写入 profile 但 bundle 未激活/)
-  assert.match(market, /partial \}/)
+  assert.match(market, /partial, builds: \(env\.builds \|\| \[\]\) \}/)
 })
 
 test('自动重启自己失败：按额度重试或显式停止，不停在僵尸态', () => {

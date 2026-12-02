@@ -158,13 +158,17 @@ function packageNameOf(spec) {
   return at > 0 ? value.slice(0, at) : value
 }
 
-/** 一个被 pnpm 拦截的构建项是否在受管白名单里（名字或精确 包@版本 均可）。 */
+/**
+ * 一个被 pnpm 拦截的构建项是否在受管白名单里 —— **只认精确的 包@版本**。
+ *
+ * 白名单是 DSHL 替用户预授权的边界：写成包名就等于放行这个包以后发布的每一个版本，
+ * 所以这里按精确匹配（fail-closed），不带版本的条目一律不算命中。
+ * 注意 pnpm approve-builds 落盘时按包名记录，那一步的粒度我们改不了（见 approveBuilds）。
+ */
 function isBuildAllowed(spec, allowlist) {
-  const name = packageNameOf(spec)
-  return (Array.isArray(allowlist) ? allowlist : []).some((entry) => {
-    const value = String(entry || '').trim()
-    return value !== '' && (value === spec || value === name)
-  })
+  const value = String(spec == null ? '' : spec).trim()
+  if (!value) return false
+  return (Array.isArray(allowlist) ? allowlist : []).some((entry) => String(entry == null ? '' : entry).trim() === value)
 }
 
 /** 纯函数：从 profile manifest 判定插件是否已安装并启用。 */
@@ -573,23 +577,90 @@ async function runCli(args) {
 }
 
 /**
- * 用 pnpm 自己的 approve-builds 批准并执行一批精确的依赖构建脚本。
+ * 构建脚本条目必须是「包名」或「包名@精确版本」，形状不对就整批拒绝（fail-closed）。
+ *
+ * 这些字符串最终会进 pnpm 的命令行：包名形状是白名单能守住的那道闸 ——
+ * 校验不过就不发命令，而不是发出去再指望 pnpm 自己报错。
+ */
+function normalizeBuildSpecs(specs) {
+  const list = []
+  for (const raw of (Array.isArray(specs) ? specs : [])) {
+    const spec = String(raw == null ? '' : raw).trim()
+    if (!spec) continue
+    const at = spec.lastIndexOf('@')
+    const name = at > 0 ? spec.slice(0, at) : spec
+    const version = at > 0 ? spec.slice(at + 1) : ''
+    if (!NPM_PACKAGE_PATTERN.test(name)) return { ok: false, error: '构建脚本的包名不合法：' + spec }
+    if (version && !EXACT_VERSION_PATTERN.test(version)) return { ok: false, error: '构建脚本的版本必须是精确版本：' + spec }
+    const key = version ? name + '@' + version : name
+    if (!list.includes(key)) list.push(key)
+  }
+  return { ok: true, list }
+}
+
+/**
+ * 从 npm 全局安装的 .cmd shim 里找出 pnpm 的 JS 入口。
+ *
+ * 为什么值得这么绕：直接跑 node <pnpm.mjs> 能同时绕开 Windows 上 .cmd 的两处坑 ——
+ * ① spawn 一个 .cmd 必须走 cmd.exe，而路径里的空格会被 cmd 的引号剥离规则切碎；
+ * ② shell:true 起出来的 cmd.exe 在超时时杀不掉底下的 node 子进程（会留孤儿）。
+ * shim 的布局是 npm 的固定产物（"%dp0%\node_modules\pnpm\bin\pnpm.mjs"），解析不到就返回空串走兜底。
+ */
+function resolvePnpmScript(pnpmPath) {
+  if (!/\.(cmd|bat)$/iu.test(pnpmPath)) return ''
+  let text = ''
+  try { text = fs.readFileSync(pnpmPath, 'utf8') } catch { return '' }
+  const match = /%dp0%[\\/]([^"\r\n]+?\.(?:mjs|cjs|js))/iu.exec(text)
+  if (!match) return ''
+  const script = path.resolve(path.dirname(pnpmPath), match[1])
+  return fs.existsSync(script) ? script : ''
+}
+
+/**
+ * 拼一条能真正跑起来的 pnpm 命令。
+ *
+ * 优先级：JS 入口（最稳） → Windows 上用 PATH 上的 pnpm（命令串里不出现绝对路径，
+ * 自然没有空格/引号问题；cwd 与 PATH 由调用方保证） → POSIX 直接执行。
+ * 参数只可能是 'approve-builds' 与已校验过的包名，因此拼进命令串是安全的。
+ */
+function pnpmLaunchCommand(env, args) {
+  const pnpmPath = String((env && env.pnpm && env.pnpm.path) || '')
+  const nodeCmd = (env && env.plan && env.plan.nodeCmd) || process.execPath
+  if (process.platform !== 'win32') return { cmd: pnpmPath, args }
+  const script = resolvePnpmScript(pnpmPath)
+  if (script) return { cmd: nodeCmd, args: [script, ...args] }
+  return { cmd: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'pnpm ' + args.join(' ')] }
+}
+
+/** 超时收尾：Windows 上 cmd.exe 包装层会留下 node 子进程，必须按进程树杀。 */
+function killSpawnTree(child) {
+  if (!child || !child.pid) return
+  if (process.platform === 'win32') {
+    try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }) } catch { /* noop */ }
+  }
+  try { child.kill() } catch { /* noop */ }
+}
+
+/**
+ * 用 pnpm 自己的 approve-builds 批准并执行一批依赖构建脚本。
  *
  * 为什么不让调用方直接写 pnpm-workspace.yaml：pnpm 11 的 allowBuilds 还参与
  * modulesFile 的持久化与后续安装的校验，交给 pnpm 写能保证格式、版本键和“批准即执行”
- * 的语义一致；DSHL 只负责把用户/白名单给出的 包@版本 原样递过去。
+ * 的语义一致；DSHL 只负责把白名单给出的 包@版本 递过去。
  *
- * 调用前提：DSH 服务已停（pnpm 要改 profile 依赖树），且这些包已经在 node_modules 里
- * （第一次 add 失败后 pnpm 已经把包放进去，此时 approve-builds 才会看到 pending 项）。
+ * 粒度提醒：approve-builds 只按**包名**接收参数、也只按包名记账。我们在这里按 包@版本
+ * 校验，守的是「这次自动放行的是不是白名单里那一版」；同一个包以后发新版，pnpm 侧仍是
+ * 已批准状态（要收回得由用户删掉 profile 里那条 allowBuilds）。这条限制不是 DSHL 能改的。
+ *
+ * 调用前提：DSH 服务已停 —— approve-builds 会真的执行安装脚本、写 node_modules，
+ * 运行中的 dsh 正占着这些文件；包也已经在 node_modules 里（第一次 add 失败后 pnpm
+ * 已经把包放进去，此时 approve-builds 才看得到 pending 项）。
  */
 async function approveBuilds(specs) {
-  const list = [...new Set((Array.isArray(specs) ? specs : [])
-    .map((spec) => String(spec || '').trim())
-    .filter((spec) => spec !== ''))]
+  const normalized = normalizeBuildSpecs(specs)
+  if (!normalized.ok) return normalized
+  const list = normalized.list
   if (list.length === 0) return { ok: false, error: '没有被 pnpm 拦截的构建脚本' }
-  // pnpm approve-builds 按包名接收参数（传 name@version 会报 UNKNOWN_PACKAGES）；
-  // 版本是否允许由调用方先用 isBuildAllowed 按精确 包@版本 校验，这里只负责执行。
-  const names = [...new Set(list.map(packageNameOf))]
   if (!envDetect) throw new Error('market: envDetect 未初始化')
   const env = await envDetect.detectEnv(false)
   if (!env || !env.plan) throw new Error('运行环境未就绪，无法批准构建脚本')
@@ -600,14 +671,21 @@ async function approveBuilds(specs) {
   const { nodeCmd } = env.plan
   const nodeDir = nodeCmd.includes(path.sep) || nodeCmd.includes('/') ? path.dirname(nodeCmd) : ''
   const pnpmDir = env.pnpm && env.pnpm.path ? path.dirname(env.pnpm.path) : ''
-  const child = spawn(env.pnpm.path, ['approve-builds', ...names], {
-    cwd: profileDir(),
-    env: withToolchainPath(Object.assign({}, process.env, { DSH_HOME: HOME }), [nodeDir, pnpmDir]),
-    windowsHide: true,
-    // Windows 的 pnpm 是 .cmd 包装脚本；shell:true 让 cmd 正确解析它。
-    shell: process.platform === 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
+  // approve-builds 按包名接收参数（传 name@version 会报 UNKNOWN_PACKAGES）；
+  // 版本是否允许由调用方先用 isBuildAllowed 按精确 包@版本 校验，这里只负责执行。
+  const names = [...new Set(list.map(packageNameOf))]
+  const launch = pnpmLaunchCommand(env, ['approve-builds', ...names])
+  let child
+  try {
+    child = spawn(launch.cmd, launch.args, {
+      cwd: profileDir(),
+      env: withToolchainPath(Object.assign({}, process.env, { DSH_HOME: HOME }), [nodeDir, pnpmDir]),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    return { ok: false, error: '启动 pnpm 失败：' + ((error && error.message) || String(error)) }
+  }
   return new Promise((resolve) => {
     const chunks = []
     let bytes = 0
@@ -621,7 +699,7 @@ async function approveBuilds(specs) {
     }
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
-    const timer = setTimeout(() => { try { child.kill() } catch { /* noop */ } }, CLI_TIMEOUT_MS)
+    const timer = setTimeout(() => { killSpawnTree(child) }, CLI_TIMEOUT_MS)
     child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: error.message || String(error) }) })
     child.on('exit', (code) => {
       clearTimeout(timer)

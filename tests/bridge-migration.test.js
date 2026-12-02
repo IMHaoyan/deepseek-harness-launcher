@@ -33,18 +33,18 @@ const BRIDGE = '@agents-anywhere/dsh-bridge-next'
 
 function loadMigration({ marked = '', selfTest = false, state = {}, installResult = { ok: true, version: '2.0.2' } } = {}) {
   const logs = []
-  const calls = { install: 0, save: 0, rm: 0 }
+  const calls = { install: 0, save: 0, rm: 0, opts: null }
   const Config = { bridgePayloadMigrated: marked }
   const market = {
     getState: () => state,
-    installByName: async () => { calls.install += 1; return installResult },
+    installByName: async (name, opts) => { calls.install += 1; calls.opts = opts; return installResult },
   }
   const src = extractSync('isBridgePayloadSpec') + '\n' + extractAsync('maybeMigrateBridgePayloadInstall') + '\nreturn maybeMigrateBridgePayloadInstall'
   const fn = new Function(
-    'SELF_TEST', 'Config', 'BRIDGE_PAYLOAD_MIGRATION', 'BRIDGE_PLUGIN', 'market', 'log', 'saveConfig', 'fs', 'path', 'HOME',
+    'SELF_TEST', 'Config', 'BRIDGE_PAYLOAD_MIGRATION', 'BRIDGE_PLUGIN', 'MANAGED_NPM_PLUGINS', 'market', 'log', 'saveConfig', 'fs', 'path', 'HOME',
     src,
   )(
-    selfTest, Config, MIGRATION_ID, BRIDGE, market,
+    selfTest, Config, MIGRATION_ID, BRIDGE, [{ id: 'bridge-next', npm: BRIDGE, buildAllowlist: ['@dataiku/uv@0.12.0'] }], market,
     (line) => logs.push(String(line)),
     () => { calls.save += 1 },
     { rmSync: () => { calls.rm += 1 } },
@@ -89,6 +89,8 @@ test('旧 payload 安装：迁移到 npm 版本，成功才记账并清缓存', 
   const run = loadMigration({ state: { installed: true, spec: 'link:C:/Users/me/.dsh/dshl/bridge-payloads/a/bridge-next.tgz' } })
   assert.equal(await run.fn(), true)
   assert.equal(run.calls.install, 1)
+  // 构建脚本白名单只有一份（MANAGED_NPM_PLUGINS）：迁移路径必须从注册表取，不能自己再写死一个版本
+  assert.deepEqual(run.calls.opts.buildAllowlist, ['@dataiku/uv@0.12.0'])
   assert.equal(run.Config.bridgePayloadMigrated, MIGRATION_ID)
   assert.equal(run.calls.save, 1)
   assert.equal(run.calls.rm, 1, '旧 payload 缓存应清掉')

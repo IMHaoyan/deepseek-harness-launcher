@@ -1401,7 +1401,10 @@ async function maybeMigrateBridgePayloadInstall() {
   }
   log('bridge: 检测到旧版随包 payload 安装（' + cur.spec + '），迁移到 npm 版本 …')
   try {
-    const upgraded = await market.installByName(BRIDGE_PLUGIN, { force: true, buildAllowlist: ['@dataiku/uv@0.12.0'] })
+    // 构建脚本白名单只在 MANAGED_NPM_PLUGINS 里维护一份：迁移路径与卡片安装共用，
+    // 免得「手机连接」依赖升级后两处各写死一个版本、改一处漏一处。
+    const bridgeDef = MANAGED_NPM_PLUGINS.find((d) => d.npm === BRIDGE_PLUGIN)
+    const upgraded = await market.installByName(BRIDGE_PLUGIN, { force: true, buildAllowlist: bridgeDef && bridgeDef.buildAllowlist })
     if (!upgraded.ok) {
       log('bridge: 迁移到 npm 版本失败（下次启动重试）：' + (upgraded.error || '未知原因'))
       return false
@@ -5017,7 +5020,13 @@ function notePluginEnvFailure(id, action, info) {
   const names = same ? pluginEnvIssue.names.slice() : []
   const retry = same ? pluginEnvIssue.retry.slice() : []
   const grants = same ? (pluginEnvIssue.grants || []).slice() : []
+  // 待批准的构建脚本也要累加：同一批里几个插件会报同一份 Ignored build scripts，
+  // 直接让后一次覆盖前一次，会让「允许构建」按钮在列表被截断时凭空消失。
+  const builds = same ? (pluginEnvIssue.builds || []).slice() : []
   if (label && !names.includes(label)) names.push(label)
+  for (const spec of (Array.isArray(info.builds) ? info.builds : [])) {
+    if (!builds.includes(spec)) builds.push(spec)
+  }
   // 不可重试的原因（如 pnpm 未就绪）不给「重试」按钮：按钮必须对应真实可用的动作。
   // 构建脚本审批虽然不能“盲目重试”，但允许后要能重试这一批，所以保留 retry 记录；
   // 界面按 kind==='build-approval' 隐藏普通重试按钮、只显示「允许构建并重试」。
@@ -5041,7 +5050,7 @@ function notePluginEnvFailure(id, action, info) {
       })
     }
   }
-  pluginEnvIssue = Object.assign({}, info, { names, retry, grants, at: Date.now() })
+  pluginEnvIssue = Object.assign({}, info, { names, retry, grants, builds, at: Date.now() })
   pluginEnvNote = ''
   return true
 }
@@ -5114,24 +5123,56 @@ async function grantAndRetryPluginEnvFailures() {
 /**
  * 「允许构建脚本并重试」：只允许 pnpm 点名、且当前聚合项里记录的那几个 包@版本，
  * 然后重试同一批失败的插件。普通「重试」不能代替这一步——没批准之前 pnpm 会再拒一次。
+ *
+ * 为什么必须停服：approve-builds 会**真的执行**依赖的安装脚本（写 node_modules），
+ * 而运行中的 dsh 正握着这些文件；停不下来就一个都别批准（半执行比不执行更难收场）。
+ * 停过的服务在这里统一叫回来，绝不让它停在停止状态。
  */
 async function approveAndRetryPluginEnvFailures() {
   const issue = pluginEnvIssue
   const builds = (issue && Array.isArray(issue.builds)) ? issue.builds : []
   if (!builds.length) return { ok: false, error: '没有待允许的构建脚本' }
-  const approval = await market.approveBuilds(builds)
-  if (!approval.ok) return { ok: false, error: '允许构建脚本失败：' + (approval.error || '未知原因') }
+  if (pluginInstallAllRunning || recommendedAutoInstalling) return { ok: false, error: '插件操作正在进行中，请稍候重试', busy: true }
+  const stop = await stopServiceForPluginChange()
+  if (!stop.ok) return { ok: false, error: stop.error || '服务未完全停止，未执行构建脚本批准' }
   const items = (issue.retry || []).slice()
   const failed = []
-  for (const item of items) {
-    let r
-    try { r = await runManagedPluginAction(item.id, item.action, { defer: true }) }
-    catch (e) { r = { ok: false, error: (e && e.message) || String(e) } }
-    if (!r || !r.ok) failed.push(item.label + '：' + ((r && r.error) || '未知原因'))
+  let approved = 0
+  let retried = 0
+  try {
+    const approval = await market.approveBuilds(builds)
+    if (!approval.ok) {
+      failed.push('允许构建脚本失败：' + (approval.error || '未知原因'))
+    } else {
+      approved = builds.length
+      for (const item of items) {
+        let r
+        try { r = await runManagedPluginAction(item.id, item.action, { defer: true }) }
+        catch (e) { r = { ok: false, error: (e && e.message) || String(e) } }
+        if (r && r.ok) retried++
+        else failed.push(item.label + '：' + ((r && r.error) || '未知原因'))
+      }
+    }
+  } catch (e) {
+    failed.push((e && e.message) || String(e))
+  } finally {
+    // 上面已经停过服务：无论批准成功与否都要把它叫回来。
+    let started = false
+    try { started = await handleStart() } catch (e) { failed.push('DSH 服务启动失败：' + ((e && e.message) || String(e))) }
+    if (started) {
+      clearPendingPluginRestart() // 刚起的服务已经加载了这批安装结果，别再挂「立即重启」
+      clearPluginReceipts()
+      invalidatePluginInventory()
+    } else if (!failed.some((x) => x.indexOf('DSH 服务启动失败') === 0)) {
+      failed.push('DSH 服务启动失败，请查看控制台日志')
+    }
+    broadcastState()
   }
-  broadcastState()
-  if (failed.length) return { ok: false, error: failed.join('；'), failed: failed.length }
-  return { ok: true, approved: builds.length, retried: items.length }
+  if (failed.length) return { ok: false, error: failed.join('；'), failed: failed.length, approved, retried }
+  // 这一批彻底修好了：首启向导不该再被同一条错误卡住
+  pluginSetup.error = ''
+  log('plugins: 已允许构建脚本（' + builds.join('、') + '）并补装 ' + retried + ' 个插件')
+  return { ok: true, approved, retried }
 }
 
 /** 拉取 npm 官方源上的最新版本号；失败返回空串（卡片退化为「已安装」，不显示误导性状态）。 */
@@ -5223,7 +5264,8 @@ async function installAllManagedPlugins() {
         stopFailed = stop.error
         log('[plugins] 一键安装中止：' + stop.error)
       } else {
-        for (const target of targets) {
+        for (let i = 0; i < targets.length; i++) {
+          const target = targets[i]
           pluginInstallAllCurrent = target.label
           broadcastState()
           let r
@@ -5234,9 +5276,20 @@ async function installAllManagedPlugins() {
             clearPluginEnvFailure(target.key)
             notePluginReleaseAgeRetry(r.releaseAge)
           } else {
-            failed.push(target.label + '：' + ((r && r.error) || '未知原因'))
-            notePluginEnvFailure(target.key, 'install', (r && r.env) || market.classifyEnvFailure(String((r && r.error) || '')))
+            const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
+            failed.push(target.label + '：' + pluginFailureReason(r))
+            notePluginEnvFailure(target.key, 'install', env)
             log('[plugins] 一键安装失败 ' + target.label + '：' + ((r && r.error) || '未知原因'))
+            // 构建脚本审批是全局门禁：后面的插件会重放同一棵依赖树、报同一份错。
+            // 停在这里，但把没轮到的也记进重试清单 —— 否则「允许并重试」只补装第一个。
+            if (env && env.kind === 'build-approval') {
+              const rest = targets.slice(i + 1)
+              for (const x of rest) notePluginEnvFailure(x.key, 'install', env)
+              if (rest.length) failed.push(rest.map((x) => x.label).join('、') + ' 因同一原因未安装')
+              pluginInstallAllDone = targets.length
+              broadcastState()
+              break
+            }
           }
           pluginInstallAllDone++
           broadcastState()
@@ -5327,7 +5380,8 @@ async function updateAllManagedPlugins() {
         stopFailed = stop.error
         log('[plugins] 一键更新中止：' + stop.error)
       } else {
-        for (const target of targets) {
+        for (let i = 0; i < targets.length; i++) {
+          const target = targets[i]
           pluginInstallAllCurrent = target.label
           broadcastState()
           let r
@@ -5337,9 +5391,18 @@ async function updateAllManagedPlugins() {
             clearPluginEnvFailure(target.key)
             notePluginReleaseAgeRetry(r.releaseAge)
           } else {
-            failed.push(target.label + '：' + ((r && r.error) || '未知原因'))
-            notePluginEnvFailure(target.key, 'update', (r && r.env) || market.classifyEnvFailure(String((r && r.error) || '')))
+            const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
+            failed.push(target.label + '：' + pluginFailureReason(r))
+            notePluginEnvFailure(target.key, 'update', env)
             log('[plugins] 一键更新失败 ' + target.label + '：' + ((r && r.error) || '未知原因'))
+            if (env && env.kind === 'build-approval') {
+              const rest = targets.slice(i + 1)
+              for (const x of rest) notePluginEnvFailure(x.key, 'update', env)
+              if (rest.length) failed.push(rest.map((x) => x.label).join('、') + ' 因同一原因未更新')
+              pluginInstallAllDone = targets.length
+              broadcastState()
+              break
+            }
           }
           pluginInstallAllDone++
           broadcastState()
@@ -5405,6 +5468,17 @@ async function updateAllManagedPlugins() {
 let recommendedAutoInstalling = false
 let autoPluginPromise = null
 const pluginSetup = { running: false, completed: false, current: '', done: 0, total: 0, error: '' }
+
+/**
+ * 插件动作失败时给用户看的原因：能归类就优先用归类后的中文说明。
+ * 同一批里 N 个插件各报一句「dsh plugin 退出码 1」，会让首装用户以为 N 个插件都坏了，
+ * 而真正的原因往往只有一个（构建脚本待批准、24h 观察期、文件被占用……）。
+ */
+function pluginFailureReason(r) {
+  const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
+  if (env && env.kind) return (env.title ? env.title + '：' : '') + (env.reason || '')
+  return (r && r.error) || '未知原因'
+}
 
 function pluginSetupPlugins() {
   return [{ id: 'dshmarket', name: '插件市场', npm: market.PLUGIN_NAME, description: '发现与管理更多 DSH 插件。' },
@@ -5565,7 +5639,6 @@ async function maybeAutoInstallRecommendedPlugins() {
 async function runAutoInstallPlugins() {
   if (SELF_TEST || Config.pluginSetupChoice === 'pending' || Config.pluginSetupChoice === 'skip') return
   if (recommendedAutoInstalling || pluginInstallAllRunning) return
-  if (pluginSetup.buildApproval) delete pluginSetup.buildApproval // 新一轮重新判断，旧批次的待批准项不能留着
   const ver = app.getVersion()
   const marketPending = Config.pluginMarketAutoTryVersion !== ver && !Config.pluginMarketDeclined && pluginSetupSelected('dshmarket')
     && !market.getState(market.PLUGIN_NAME).installed
@@ -5662,7 +5735,8 @@ async function runAutoInstallPlugins() {
     pluginSetup.total = todo.length
     pluginSetup.done = 0
     const installed = []
-    for (const d of todo) {
+    for (let i = 0; i < todo.length; i++) {
+      const d = todo[i]
       pluginSetup.current = d.name
       broadcastState()
       let r
@@ -5674,20 +5748,17 @@ async function runAutoInstallPlugins() {
         notePluginReleaseAgeRetry(r.releaseAge)
       } else {
         const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
-        // 环境级错误优先用归类后的中文原因：全批一起失败时，「所有插件都报 dsh plugin
-        // 退出码 1」会让首次安装的用户以为六个插件都坏了；真正原因往往只有一个。
-        const reason = env && env.kind
-          ? ((env.title ? env.title + '：' : '') + (env.reason || ''))
-          : ((r && r.error) || '未知原因')
-        failed.push(d.name + '：' + reason)
+        failed.push(d.name + '：' + pluginFailureReason(r))
         notePluginEnvFailure(d.id, 'install', env)
         // 构建脚本审批是全局门禁：第一个插件撞上后，后面的插件会重放同一棵依赖树、
-        // 报同一份错。停在第一个，让用户看到一条原因即可；允许后由「重试失败的插件」
-        // 统一补装其余项。
+        // 报同一份错。停在第一个，但**必须把后面没轮到的插件也记进重试** —— 本版本的
+        // 自动代装已经记账（pluginAutoInstallTriedVersion），漏记就永远不会再补装。
         if (env && env.kind === 'build-approval') {
-          pluginSetup.buildApproval = { plugin: d.name, builds: Array.isArray(env.builds) ? env.builds : [] }
+          const rest = todo.slice(i + 1)
+          for (const x of rest) notePluginEnvFailure(x.id, 'install', env)
+          if (rest.length) failed.push(rest.map((x) => x.name).join('、') + ' 因同一原因未安装')
+          pluginSetup.done += 1 + rest.length
           pluginSetup.current = ''
-          pluginSetup.done++
           broadcastState()
           break
         }

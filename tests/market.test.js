@@ -80,11 +80,25 @@ test('parseIgnoredBuilds：从 pnpm 输出抠出精确的 包@版本，忽略说
   assert.deepEqual(market.parseIgnoredBuilds(undefined), [])
 })
 
-test('isBuildAllowed：名字或精确 包@版本 都可以匹配，不在白名单的不放行', () => {
-  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv']), true)
+test('isBuildAllowed：只认精确 包@版本（写成包名等于放行以后所有版本）', () => {
   assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv@0.12.0']), true)
+  assert.equal(market.isBuildAllowed('@dataiku/uv@0.12.0', ['@dataiku/uv']), false, '不带版本的条目不该命中')
   assert.equal(market.isBuildAllowed('@dataiku/uv@0.13.0', ['@dataiku/uv@0.12.0']), false)
-  assert.equal(market.isBuildAllowed('esbuild@0.21.5', ['@dataiku/uv']), false)
+  assert.equal(market.isBuildAllowed('esbuild@0.21.5', ['@dataiku/uv@0.12.0']), false)
+  assert.equal(market.isBuildAllowed('', ['']), false)
+})
+
+test('approveBuilds：包名/版本形状不对就整批拒绝，不发任何命令', async () => {
+  assert.deepEqual(await market.approveBuilds([]), { ok: false, error: '没有被 pnpm 拦截的构建脚本' })
+  const named = await market.approveBuilds(['pkg name'])
+  assert.equal(named.ok, false)
+  assert.match(named.error, /包名不合法/)
+  const injected = await market.approveBuilds(['@dataiku/uv;calc@0.12.0'])
+  assert.equal(injected.ok, false, '带 shell 元字符的包名必须在入口被拦掉')
+  assert.match(injected.error, /包名不合法/)
+  const range = await market.approveBuilds(['@dataiku/uv@^0.12.0'])
+  assert.equal(range.ok, false)
+  assert.match(range.error, /精确版本/)
 })
 
 test('classifyEnvFailure：build-approval 带上待批准清单，并保留人工批准提示', () => {
