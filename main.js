@@ -918,6 +918,7 @@ const server = {
   launchUrl: null, // 本轮服务 stdout 打印的访问地址（新 DSH 带一次性 token，形如 ?token=xxx）；null=未知/无鉴权
   phaseLine: '', // 启动期"当前环节"：服务进程最近一条插件日志（说明页在"等待端口就绪"后面显示它）
   phaseAt: 0, // 上面那行到达的时间（页面据此显示"（N 秒前）"，避免把已过去的事说成"正在"）
+  phaseFrom: '', // 这行是谁写的：service=服务进程输出；launcher=启动器自己的真实动作（装插件）
   errTail: [], // 子进程 stderr 尾部若干行：**失败原因的唯一来源**（server.err.log 是同一份证据的落盘）
   // 插件没生效的证据：DSH 对「bundle 被跳过 / 行没激活」只写 stderr、不影响启动，
   // 于是服务一切正常、插件页却显示"已安装"，重启永远不生效（2026-09-29 事故）。
@@ -974,6 +975,7 @@ function beginLoadingProgress(reason) {
   runningProgress = steps.length ? { reason, steps, index: 0, startedAt: Date.now() } : null
   server.phaseLine = '' // 新一轮流程：上一轮的"当前环节"作废
   server.phaseAt = 0
+  server.phaseFrom = ''
   pushLoadingProgress()
 }
 
@@ -999,6 +1001,8 @@ function loadingProgressPayload() {
     // 当前环节：服务进程最近一条插件日志（'' = 没有可展示的，页面显示 phaseFallback）
     phase: server.phaseLine || '',
     phaseAt: server.phaseAt || 0,
+    // 这一行是服务进程日志还是启动器自己的动作 —— 页面前缀据此变化，不把启动器的动作冒充成服务日志
+    phaseFrom: server.phaseFrom || '',
     // 兜底文案由主进程给：文案只有一处定义（start-progress.js），页面不自己编一套
     phaseFallback: startProgress.PHASE_FALLBACK,
   }
@@ -1012,6 +1016,20 @@ function noteChildPhase(child, chunk) {
   if (!picked) return
   server.phaseLine = picked
   server.phaseAt = Date.now()
+  server.phaseFrom = 'service'
+}
+
+/**
+ * 说明页的「当前环节」—— 插件批次期间由启动器自己写。
+ * 那个时候服务已经停了，没有任何服务进程输出可转述；不写这一行，页面就会停在
+ * 「第 N 步 · 停止旧服务 + 服务进程暂无输出」，用户看到的就是"卡在启动"。
+ * 这里只写**真实在做的事**（正在装哪个插件、在等什么），不猜、不美化。
+ */
+function noteLauncherPhase(text) {
+  server.phaseLine = String(text || '')
+  server.phaseAt = text ? Date.now() : 0
+  server.phaseFrom = text ? 'launcher' : ''
+  pushLoadingProgress()
 }
 
 // 只推给"正显示说明页"的标签视图；页面再按 reason 过滤（失败页 reason 不同 → 不显示步骤行）
@@ -5267,6 +5285,8 @@ async function installAllManagedPlugins() {
         for (let i = 0; i < targets.length; i++) {
           const target = targets[i]
           pluginInstallAllCurrent = target.label
+          markLoadingProgress('plugins')
+          noteLauncherPhase('正在处理 ' + target.label + '（' + (i + 1) + '/' + targets.length + '）')
           broadcastState()
           let r
           try { r = await target.run() } catch (e) { r = { ok: false, error: (e && e.message) || String(e) } }
@@ -5299,6 +5319,7 @@ async function installAllManagedPlugins() {
   } finally {
     pluginInstallAllRunning = false
     pluginBatchKind = ''
+    noteLauncherPhase('') // 批次收尾：说明页回到"服务进程…/重启"那一段
     pluginInstallAllCurrent = ''
     pluginInstallAllError = stopFailed || (failed.length ? failed.join('；') : '')
     releaseProfileOp()
@@ -5383,6 +5404,8 @@ async function updateAllManagedPlugins() {
         for (let i = 0; i < targets.length; i++) {
           const target = targets[i]
           pluginInstallAllCurrent = target.label
+          markLoadingProgress('plugins')
+          noteLauncherPhase('正在处理 ' + target.label + '（' + (i + 1) + '/' + targets.length + '）')
           broadcastState()
           let r
           try { r = await target.run() } catch (e) { r = { ok: false, error: (e && e.message) || String(e) } }
@@ -5412,6 +5435,7 @@ async function updateAllManagedPlugins() {
   } finally {
     pluginInstallAllRunning = false
     pluginBatchKind = ''
+    noteLauncherPhase('') // 批次收尾：说明页回到"服务进程…/重启"那一段
     pluginInstallAllCurrent = ''
     pluginInstallAllError = stopFailed || (failed.length ? failed.join('；') : '')
     releaseProfileOp()
@@ -5729,6 +5753,7 @@ async function runAutoInstallPlugins() {
       return // 尚未改盘，不记本版本尝试
     }
     stopped = true
+    markLoadingProgress('plugins') // 说明页从"停止旧服务"前进到"安装插件"
     Config.pluginAutoInstallTriedVersion = ver
     if (marketPending) Config.pluginMarketAutoTryVersion = ver
     try { saveConfig() } catch { /* noop */ }
@@ -5738,6 +5763,7 @@ async function runAutoInstallPlugins() {
     for (let i = 0; i < todo.length; i++) {
       const d = todo[i]
       pluginSetup.current = d.name
+      noteLauncherPhase('正在安装 ' + d.name + '（' + (i + 1) + '/' + todo.length + '）')
       broadcastState()
       let r
       try { r = await market.installByName(d.npm, { buildAllowlist: d.buildAllowlist }) }
@@ -5768,6 +5794,7 @@ async function runAutoInstallPlugins() {
       pluginSetup.done++
       broadcastState()
     }
+    noteLauncherPhase('插件已装好，正在重启服务让它们生效')
     pluginSetup.current = '启动 DSH，使插件生效'
     broadcastState()
     // 同一批只在这里启动一次。即使全失败，pnpm 也可能改了依赖；不能把服务留在停止状态。

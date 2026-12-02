@@ -48,7 +48,7 @@ function harness(options = {}) {
     applyPluginChange: async (verb, version, spec) => { calls.applied.push({ verb, version, spec }); calls.events.push('apply'); return options.apply !== false },
     handleStart: async () => { calls.starts++; calls.events.push('start'); return options.start !== false },
     saveConfig: () => { calls.saves++; if (options.onSave) options.onSave(Config); return options.save !== false },
-    broadcastState: () => { calls.broadcasts++ }, log() {}, notify() {}, consoleIsOpen: () => true,
+    broadcastState: () => { calls.broadcasts++ }, noteLauncherPhase() {}, markLoadingProgress() {}, log() {}, notify() {}, consoleIsOpen: () => true,
     clearPluginEnvFailure: () => { if (options.clearThrows) throw new Error('记账异常') },
     notePluginEnvFailure: (id, action, info) => { calls.envFailures.push({ id, action, kind: info && info.kind }) },
     notePluginReleaseAgeRetry() {}, invalidatePluginInventory() {},

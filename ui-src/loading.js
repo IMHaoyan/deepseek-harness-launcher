@@ -46,7 +46,9 @@ const TEXTS = {
   },
   plugin: {
     title: '正在应用插件变更…',
-    sub: '正在安装或卸载 DSH 插件，完成后会自动重启服务并回到页面（约 10~60 秒）。',
+    // 首次安装要下载依赖并跑构建脚本，实测六件套在干净机器上要两分多钟；
+    // 只报 10~60 秒会让人在第 61 秒就以为卡住了。
+    sub: '正在安装或卸载 DSH 插件：首次安装要下载依赖，可能需要几分钟；之后每次变更通常 10~60 秒。完成后会自动重启服务并回到页面。',
     btn: '重新加载',
   },
   recovery: {
@@ -196,9 +198,13 @@ function renderPhase() {
   const line = String(progressData.phase || '')
   if (line) {
     const ago = progressData.phaseAt ? Math.round((Date.now() - progressData.phaseAt) / 1000) : 0
-    phaseEl.textContent = '服务进程日志：' + line + (ago >= 3 ? '（' + ago + ' 秒前）' : '')
+    // 前缀必须跟着**来源**走：装插件那一行是启动器自己写的，冒充"服务进程日志"就是撒谎
+    // （那时候服务已经停了，不可能有服务日志）。
+    const prefix = progressData.phaseFrom === 'launcher' ? '当前：' : '服务进程日志：'
+    phaseEl.textContent = prefix + line + (ago >= 3 ? '（' + ago + ' 秒前）' : '')
   } else {
-    phaseEl.textContent = progressData.phaseFallback || ''
+    // 插件批次里服务是停着的，"暂无输出"会被读成"卡住了"；这里说的是真实状态：在准备装插件。
+    phaseEl.textContent = progressData.reason === 'plugin' ? '正在准备插件安装…' : (progressData.phaseFallback || '')
   }
   phaseEl.classList.toggle('hidden', !phaseEl.textContent)
 }
