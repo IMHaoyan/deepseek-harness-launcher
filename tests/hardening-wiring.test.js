@@ -9,7 +9,9 @@ const os = require('node:os')
 const path = require('node:path')
 
 const root = path.resolve(__dirname, '..')
-const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
+// 源码切片必须先归一化行尾：Windows 的 core.autocrlf 会把检出写成 CRLF，
+// 而下面用的都是 '\n}\n' 这类标记 —— 不归一化的话整组断言会拿到空串（假红）。
+const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8').replace(/\r\n?/gu, '\n')
 
 function sliceFunction(source, signature, tail = '\n}\n') {
   const start = source.indexOf(signature)
