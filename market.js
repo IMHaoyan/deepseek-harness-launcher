@@ -443,9 +443,10 @@ function classifyEnvFailure(output) {
     return {
       kind: 'build-approval',
       title: '插件依赖的安装脚本等待批准',
-      reason: 'pnpm 已阻止尚未批准的依赖构建脚本' + named + '；请在 ' + profileDir()
-        + ' 目录运行 pnpm approve-builds，仅批准你信任的依赖，然后回到这里重试安装。'
-        + '详情见日志中的 Ignored build scripts 列表。普通重试不会自动批准脚本。',
+      reason: 'pnpm 已阻止尚未批准的依赖构建脚本' + named + '。这些脚本会以你的用户权限运行，'
+        + '需要你确认：在「插件管理」页点「允许构建并重试」（会先停服务，批准后补装并重启）。'
+        + '也可以自己在 ' + profileDir() + ' 目录运行 pnpm approve-builds。'
+        + '普通重试不会自动批准脚本，详情见日志中的 Ignored build scripts 列表。',
       builds,
       entries: [], recoversAt: '', recoverable: false,
     }

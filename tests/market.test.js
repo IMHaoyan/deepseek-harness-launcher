@@ -107,6 +107,7 @@ test('classifyEnvFailure：build-approval 带上待批准清单，并保留人�
   assert.deepEqual(info.builds, ['@dataiku/uv@0.12.0'])
   assert.match(info.reason, /@dataiku\/uv@0\.12\.0/)
   assert.match(info.reason, /pnpm approve-builds/)
+  assert.match(info.reason, /「允许构建并重试」/, '文案要指向界面上真实存在的动作，而不是只教用户敲命令')
   assert.equal(info.recoverable, false, '构建脚本必须经批准，不能给盲目的普通重试')
 })
 

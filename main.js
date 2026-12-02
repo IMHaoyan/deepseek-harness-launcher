@@ -5757,6 +5757,8 @@ async function runAutoInstallPlugins() {
           const rest = todo.slice(i + 1)
           for (const x of rest) notePluginEnvFailure(x.id, 'install', env)
           if (rest.length) failed.push(rest.map((x) => x.name).join('、') + ' 因同一原因未安装')
+          // 向导这一屏没有恢复按钮，只说"失败"等于把人卡在这里：给出真实可点的下一步。
+          failed.push('打开控制台「插件管理」页，点「允许构建并重试」即可继续这批安装')
           pluginSetup.done += 1 + rest.length
           pluginSetup.current = ''
           broadcastState()
@@ -5776,7 +5778,9 @@ async function runAutoInstallPlugins() {
     if (!started) failed.push('插件安装已结束，但 DSH 启动失败，请查看控制台日志')
     if (failed.length) {
       log('plugins: 自动安装失败 ' + failed.join('；'))
-      notify('DeepSeek Harness Launcher', '推荐插件自动安装失败（可在插件页手动重试）：' + failed.join('；').slice(0, 160), undefined, 'recovery')
+      // 文案只说"去哪处理"：不同失败原因对应的按钮不同（重试 / 授权 / 允许构建），
+      // 在这里点名某一个按钮等于替用户猜原因。
+      notify('DeepSeek Harness Launcher', '推荐插件自动安装失败（打开控制台「插件管理」页可处理）：' + failed.join('；').slice(0, 160), undefined, 'recovery')
     }
   } catch (error) {
     failed.push(error.message || String(error))

@@ -148,6 +148,7 @@ test('构建脚本审批失败：停在第一个插件，只解释一次，没�
   assert.match(api.pluginSetup.error, /插件依赖的安装脚本等待批准/)
   assert.match(api.pluginSetup.error, /@dataiku\/uv@0\.12\.0/)
   assert.match(api.pluginSetup.error, /推荐B 因同一原因未安装/, '没轮到的插件要说清楚为什么没装')
+  assert.match(api.pluginSetup.error, /「允许构建并重试」/, '向导这一屏没有恢复按钮，必须指出真实可点的下一步')
   // 本版本的自动代装已经记账（pluginAutoInstallTriedVersion），漏记就等于永远不补装。
   assert.deepEqual(calls.envFailures, [
     { id: 'a', action: 'install', kind: 'build-approval' },
