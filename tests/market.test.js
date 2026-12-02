@@ -157,7 +157,7 @@ test('pnpm 视图：默认不关策略，只有被 24h 观察期整体拒绝时�
   assert.match(src, /const RELEASE_AGE_OVERRIDE = releaseAge\.RELEASE_AGE_OVERRIDE/, '放行参数从唯一来源取')
   assert.match(src, /require\('\.\/release-age'\)/, '判定要走共享模块，不许再复制一份')
   assert.match(src, /withReleaseAgeOverride\(withReleaseAgeOverride\(list\)\)|withReleaseAgeOverride\(list\)/, '放行参数只用在重试路径上')
-  assert.match(src, /async function runCliOnce\(args\)/, '必须有一个「不注入放行参数」的基础执行器')
+  assert.match(src, /async function runCliOnce\(args, timeoutMs = CLI_TIMEOUT_MS\)/, '必须有一个「不注入放行参数」的基础执行器，并允许按调用点收紧超时')
   assert.match(src, /if \(!releaseAgeViolation\(e && e\.output\)\) throw e/, '只有命中 24h 观察期判定才重试，其它错误原样抛出')
   assert.deepEqual(market.withReleaseAgeOverride(['add', 'pkg@1.0.0', '-w']), ['add', '--config.minimumReleaseAge=0', 'pkg@1.0.0', '-w'])
   assert.deepEqual(market.withReleaseAgeOverride(['remove', 'pkg', '-w']), ['remove', '--config.minimumReleaseAge=0', 'pkg', '-w'])
@@ -214,8 +214,8 @@ test('runCli：默认跑一次；命中判定才放行重试一次；其它错�
   const fs = require('node:fs')
   const path = require('node:path')
   const src = fs.readFileSync(path.join(__dirname, '..', 'market.js'), 'utf8').replace(/\r\n?/gu, '\n')
-  const start = src.indexOf('async function runCli(args) {')
-  const end = src.indexOf('\n}\n', src.indexOf('async function runCli(args) {')) + 3
+  const start = src.indexOf('async function runCli(args, opts = {}) {')
+  const end = src.indexOf('\n}\n', src.indexOf('async function runCli(args, opts = {}) {')) + 3
   assert.ok(start > 0 && end > start, '找不到 runCli')
   const fnSrc = src.slice(start, end)
 
@@ -223,11 +223,13 @@ test('runCli：默认跑一次；命中判定才放行重试一次；其它错�
     const calls = []
     const ctx = {
       log: () => {},
+      CLI_TIMEOUT_MS: 15 * 60 * 1000,
       withReleaseAgeOverride: market.withReleaseAgeOverride,
       releaseAgeViolation: market.releaseAgeViolation,
       parseReleaseAgeEntries: market.parseReleaseAgeEntries,
-      runCliOnce: async (args) => {
+      runCliOnce: async (args, timeoutMs) => {
         calls.push(args.slice())
+        assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, '每次执行都要带一个真实的上限（默认 15 分钟）')
         const r = behaviour(args, calls.length)
         if (r instanceof Error) throw r
         return r

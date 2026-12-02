@@ -27,6 +27,10 @@ const NPM_PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
 const EXACT_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
 const PROFILE_MANIFEST_MAX_BYTES = 1 * 1024 * 1024
 const CLI_TIMEOUT_MS = 15 * 60 * 1000 // 首次安装要拉完整依赖树，给足时间
+// 批准构建脚本之后的那次补装：包已经落盘，剩下的只是重建链接与补记 bundle。
+// 真机首启实测过 pnpm 打完 "Done" 却一直不退出（见 installByName 的兜底），
+// 所以这里给一个**短**上限 —— 卡住的代价不能是让首启向导等 15 分钟。
+const POST_APPROVAL_RETRY_TIMEOUT_MS = 2 * 60 * 1000
 const MAX_CLI_OUTPUT_BYTES = 64 * 1024
 
 let HOME = ''
@@ -499,7 +503,7 @@ function classifyEnvFailure(output) {
 }
 
 /** 跑一次 `dsh plugin`（不注入任何放行参数），失败时把完整输出挂在 error 上供上层分类。 */
-async function runCliOnce(args) {
+async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
   if (!envDetect) throw new Error('market: envDetect 未初始化')
   const env = await envDetect.detectEnv(false)
   if (!env || !env.plan) throw new Error('运行环境未就绪，无法安装插件')
@@ -533,7 +537,10 @@ async function runCliOnce(args) {
     }
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
-    const timer = setTimeout(() => { try { child.kill() } catch { /* noop */ } }, CLI_TIMEOUT_MS)
+    // 到点必须按**进程树**收尾：dsh 会把 pnpm 挂在 cmd.exe 下面，
+    // 只 kill 直接子进程会留下 pnpm 孤儿，继续占着 profile 与 store。
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; killSpawnTree(child) }, timeoutMs)
     child.on('error', (e) => { clearTimeout(timer); reject(e) })
     child.on('exit', (code) => {
       clearTimeout(timer)
@@ -543,9 +550,13 @@ async function runCliOnce(args) {
         log('dsh plugin 失败输出（最多保留 64 KiB）：\n' + output)
         // ★ 头部必须留着：错误码在最前面，只留尾部会切出 `TCHING_VERSION]` 这种残骸
         //   （2026-10-12 真实截图）。省略策略见 release-age.js 的 quoteForError。
-        const err = new Error('dsh plugin 退出码 ' + code + (output ? '：' + releaseAge.quoteForError(output) : ''))
+        const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+        const err = new Error(timedOut
+          ? 'dsh plugin 在 ' + seconds + ' 秒内没有结束（已终止它和它拉起的 pnpm）' + (output ? '：' + releaseAge.quoteForError(output) : '')
+          : 'dsh plugin 退出码 ' + code + (output ? '：' + releaseAge.quoteForError(output) : ''))
         err.exitCode = code
         err.output = output // 完整输出：分类 / 抠条目都靠它（错误文案里只留头+尾）
+        err.timedOut = timedOut // 调用方据此区分「被我们掐掉的」和「自己失败的」
         reject(err)
       }
     })
@@ -556,17 +567,18 @@ async function runCliOnce(args) {
  * add/remove 的统一入口：**先按策略默认跑**，只有被 24h 观察期整体拒绝时才用一次性放行重试一次。
  * 成功后回传 releaseAge（被拒条目 + 是否走了重试），界面据此解释「为什么别的工具这几天用不了」。
  */
-async function runCli(args) {
+async function runCli(args, opts = {}) {
   const list = Array.isArray(args) ? args : []
+  const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? opts.timeoutMs : CLI_TIMEOUT_MS
   try {
-    return await runCliOnce(list)
+    return await runCliOnce(list, timeoutMs)
   } catch (e) {
     if (!releaseAgeViolation(e && e.output)) throw e
     const entries = parseReleaseAgeEntries(e && e.output)
     log('pnpm 的 24h 新版本观察期拒绝了整份 lockfile（' + entries.length + ' 个条目）：'
       + (list[0] || '') + ' —— 一次性放行后重试')
     try {
-      const r = await runCliOnce(withReleaseAgeOverride(list))
+      const r = await runCliOnce(withReleaseAgeOverride(list), timeoutMs)
       return Object.assign({}, r, { releaseAge: { entries, retried: true } })
     } catch (e2) {
       const err = new Error(((e2 && e2.message) || String(e2)) + '（已用一次性放行重试过一次）')
@@ -790,8 +802,9 @@ async function installByName(name, opts = {}) {
         try { approval = await approveBuilds(builds) }
         catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
         if (approval.ok) {
+          const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
           try {
-            const retry = await runCli(['add', installSpec, '-w'])
+            const retry = await runCli(['add', installSpec, '-w'], { timeoutMs: retryTimeoutMs })
             ensureProfileBundle(profileDir(), pkg)
             const afterRetry = pluginStateOf(readProfileManifest(), pkg)
             if (!afterRetry.installed || !afterRetry.bundle) {
@@ -802,8 +815,31 @@ async function installByName(name, opts = {}) {
             s.busy = ''
             return { ok: true, version: afterRetry.version, releaseAge: (retry && retry.releaseAge) || null, approvedBuilds: builds }
           } catch (retryError) {
-            error = retryError
-            env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
+            // 真机首启实测：批准之后 pnpm 打完 "Done" 就再也不退出，dsh 的命令行一直挂着。
+            // 到点被我们掐掉时，依赖树其实已经就位 —— 直接按 pnpm 的结果把 bundle 补记上，
+            // 别让用户为了一个「进程没退」再等一整轮、最后还停在半装状态。
+            let recovered = false
+            if (retryError && retryError.timedOut) {
+              try {
+                const stuck = pluginStateOf(readProfileManifest(), pkg)
+                if (stuck.installed) {
+                  ensureProfileBundle(profileDir(), pkg)
+                  const afterStuck = pluginStateOf(readProfileManifest(), pkg)
+                  if (afterStuck.installed && afterStuck.bundle) {
+                    noteLastChange(pkg, '已安装 ' + pkg + '@' + afterStuck.version)
+                    log('installed ' + pkg + '@' + afterStuck.version + '（已允许构建脚本：' + builds.join('、')
+                      + '；dsh 命令行没有退出，已按 pnpm 的结果补记 bundle）')
+                    s.busy = ''
+                    recovered = true
+                    return { ok: true, version: afterStuck.version, releaseAge: null, approvedBuilds: builds, recoveredAfterTimeout: true }
+                  }
+                }
+              } catch { /* 补记失败就落回失败路径：让用户看到真实原因，不编造成功 */ }
+            }
+            if (!recovered) {
+              error = retryError
+              env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
+            }
           }
         } else {
           s.error = ((e && e.message) || String(e)) + '；自动允许构建脚本失败：' + (approval.error || '未知原因')

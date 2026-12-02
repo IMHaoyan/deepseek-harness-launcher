@@ -104,7 +104,7 @@ function fakeDsh(home) {
   return bin
 }
 
-function buildApprovalFixture(t) {
+function buildApprovalFixture(t, opts = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dshl-build-approve-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const dir = path.join(home, 'profiles', 'web')
@@ -117,10 +117,43 @@ function buildApprovalFixture(t) {
       dsh: { bundle: { patch: './cordis.patch.yml' } } })).buffer }))
   const pnpm = fakePnpm(home)
   market.initMarket({ home, log: () => {}, envDetect: { detectEnv: async () => ({
-    plan: { nodeCmd: process.execPath, dshBin: fakeDsh(home) }, pnpm: { status: 'ok', path: pnpm.path },
+    plan: { nodeCmd: process.execPath, dshBin: (opts.fakeDsh || fakeDsh)(home) }, pnpm: { status: 'ok', path: pnpm.path },
   }) } })
   return { file, pnpm }
 }
+
+/** 真机首启实测的那种 dsh：依赖与 node_modules 都写好了，但进程打完 pnpm 的 "Done" 后不再退出。 */
+function fakeDshHangsAfterInstall(home) {
+  const bin = path.join(home, 'fake-dsh-hang.cjs')
+  fs.writeFileSync(bin, [
+    "const fs = require('node:fs'); const path = require('node:path');",
+    "const file = path.join(process.cwd(), 'package.json');",
+    "const m = JSON.parse(fs.readFileSync(file, 'utf8'));",
+    "const first = !m.dependencies['recovery-pkg'];",
+    "m.dependencies['recovery-pkg'] = '1.0.0';",
+    "fs.writeFileSync(file, JSON.stringify(m));",
+    "const pkgDir = path.join(process.cwd(), 'node_modules', 'recovery-pkg');",
+    "fs.mkdirSync(pkgDir, { recursive: true });",
+    "fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'recovery-pkg', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }));",
+    "fs.writeFileSync(path.join(pkgDir, 'cordis.patch.yml'), '- insert: []');",
+    "if (first) { console.error('[ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: @dataiku/uv@0.12.0'); process.exitCode = 1 }",
+    "else { setInterval(() => {}, 1000) }",
+  ].join('\n'))
+  return bin
+}
+
+;(isWin ? test : test.skip)('批准构建脚本后 dsh 不退出：到点结束进程树，并按 pnpm 的结果补记 bundle', async (t) => {
+  const { file } = buildApprovalFixture(t, { fakeDsh: fakeDshHangsAfterInstall })
+  const started = Date.now()
+  const r = await market.installByName('recovery-pkg', {
+    force: true, buildAllowlist: ['@dataiku/uv@0.12.0'], retryTimeoutMs: 2000,
+  })
+  assert.equal(r.ok, true, r.error)
+  assert.equal(r.recoveredAfterTimeout, true, '超时后要按 pnpm 已经落盘的结果补记，而不是判失败')
+  assert.ok(Date.now() - started < 30000, '不能被 15 分钟的默认上限挂在首启流程里')
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(manifest.dsh.profile.bundles, ['base', 'recovery-pkg'], 'bundle 必须补上，否则插件算半装')
+})
 
 ;(isWin ? test : test.skip)('受管白名单：构建脚本被拦 → 自动批准一次 → 重装成功', async (t) => {
   const { file, pnpm } = buildApprovalFixture(t)
