@@ -56,6 +56,8 @@ test('界面接线：闸门页不可绕过，只提供升级与退出两条路',
   assert.match(html, /id="btnNodeGateUpgrade"/, '要有升级按钮')
   assert.match(html, /id="btnNodeGateQuit"/, '要有退出启动器')
   assert.match(app, /renderNodeGate\(state\.nodeGate\)/, '每次状态推送都要渲染闸门')
+  // 托盘/双击：闸门开着时不能把用户丢到离线网页，必须落到控制台的闸门页
+  assert.match(main, /function openDshOrConsole\(\) \{\n  [^\n]*\n  if \(nodeGateState\(\)\.needed\) \{ showConsolePage\('main'\); return \}/, '打开入口要认闸门')
   assert.match(app, /cmd\('envInstall', \{ items: \['node'\], forceNodeInstall: true, nodeUpgrade: true, nodeGate: true \}\)/, '升级走真实的 Node 升级通道，并带上闸门标记（没受管安装时改用自己的用户级副本）')
   assert.match(app, /\$\('btnNodeGateQuit'\)\.addEventListener\('click', \(\) => \{ void cmd\('exit'\); \}\)/, '退出走真实退出通道')
 })

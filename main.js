@@ -6647,6 +6647,8 @@ async function restartDshForConsole() {
 
 // 统一"打开"入口：环境未就绪或端口被占用 → 打开控制台（一键安装/一键换端口入口）；否则 → 独立窗口
 function openDshOrConsole() {
+  // 闸门开启时服务本来就起不来：把控制台的闸门页推到前台，别把用户丢到离线页
+  if (nodeGateState().needed) { showConsolePage('main'); return }
   if (envReady() && !server.blockedReason) openWebUi({ hideConsole: true })
   else showConsolePage(server.blockedReason ? 'main' : (firstRun ? 'wizard' : 'env'))
 }
