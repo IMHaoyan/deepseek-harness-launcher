@@ -12,6 +12,13 @@ const app = read('ui-src/app.js')
 const html = read('ui-src/index.html')
 const builtHtml = read('wwwroot/index.html')
 
+test('补启动不空转：闸门开着时 onTick 不再每 2 秒重试一次', () => {
+  const start = main.indexOf('function maybeStartDeferred() {')
+  assert.ok(start > 0, '找不到 maybeStartDeferred')
+  const body = main.slice(start, start + 600)
+  assert.match(body, /!nodeGateState\(\)\.needed/, '闸门开着时不得再触发补启动')
+})
+
 test('主进程接线：闸门模块、配置字段、启动拦截、状态推送、装完收尾', () => {
   assert.match(main, /const nodeGate = require\('\.\/node-gate'\)/, '要引入闸门模块')
   assert.match(main, /nodeGateDone: ''/, 'Config 要有闸门记账字段')
@@ -29,7 +36,8 @@ test('handleStart：闸门判定在环境就绪判定之前，命中就返回 fa
   const readyAt = body.indexOf('if (!envReady()) {')
   assert.ok(gateAt > 0, 'handleStart 里要判闸门')
   assert.ok(readyAt > gateAt, '闸门必须排在环境就绪判定之前')
-  assert.match(body, /if \(gate\.needed\) \{[\s\S]{0,400}?return false/, '命中闸门必须拒绝启动服务')
+  assert.match(body, /if \(gate\.needed\) \{[\s\S]{0,900}?return false/, '命中闸门必须拒绝启动服务')
+  assert.match(body, /if \(!nodeGateLogged\) \{[\s\S]{0,120}?log\(`node gate: 拦住启动/, '闸门日志每次运行只记一次（补启动会反复走到这里）')
 })
 
 test('nodeGateState 用真实探测结果驱动判定（切片执行）', () => {

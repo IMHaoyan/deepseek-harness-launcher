@@ -172,8 +172,9 @@ let envRefreshSeq = 0
 let envForceRefreshInFlight = false
 // 显式「升级 Node.js」任务是否停过服务：失败/取消后要负责把服务拉回来（成功路径由 onDone 自动启动）
 let nodeUpgradeRestartPending = false
-// 闸门通知只在本次运行里发一次，避免每次启动尝试都弹
+// 闸门通知/日志只在本次运行里各发一次，避免每次启动尝试都弹、都写
 let nodeGateNotified = false
+let nodeGateLogged = false
 // 串行流程：用户点了「升级 Node 并更新 DSH」。Node 安装成功后不先启动服务，直接继续 DSH 更新；
 // 失败/取消时清掉，避免下一次普通安装完成后误触发一次 DSH 更新。
 let pendingDshUpdateAfterNode = false
@@ -443,7 +444,8 @@ function envReady() {
 let startWhenReady = false
 
 function maybeStartDeferred() {
-  if (startWhenReady && envReady() && !server.running()) {
+  // 闸门开着时环境再就绪也启动不了：不拦这一下就会每 2 秒空转一次（日志刷屏 + 反复抢焦点）
+  if (startWhenReady && envReady() && !server.running() && !nodeGateState().needed) {
     startWhenReady = false
     log('environment became ready, starting deferred service')
     void handleStart().then((ok) => { if (ok) return maybeAutoInstallRecommendedPlugins() }) // 基础服务启动完成后，同批补装全部预装插件
@@ -6561,9 +6563,14 @@ async function handleStart(allowDuringUpdate = false) {
   const gate = nodeGateState()
   if (gate.needed) {
     startWhenReady = true
-    log(`node gate: 拦住启动 —— 当前 Node.js v${gate.current}，要求 ${gate.targetMajor} LTS`)
+    // 只在本次运行里记一次：自动重启/补启动会反复走到这里，逐次打点会把日志刷爆
+    if (!nodeGateLogged) {
+      nodeGateLogged = true
+      log(`node gate: 拦住启动 —— 当前 Node.js v${gate.current}，要求 ${gate.targetMajor} LTS`)
+    }
     if (!SELF_TEST) {
-      showConsolePage('main')
+      // 控制台已经开着（闸门页是覆盖层）就别再抢一次焦点
+      if (!consoleIsOpen()) showConsolePage('main')
       if (!nodeGateNotified) {
         nodeGateNotified = true
         notify('DeepSeek Harness', `本版本要求先把 Node.js 升到 ${gate.targetMajor} LTS（当前 v${gate.current}），控制台已打开`, undefined, 'service')
