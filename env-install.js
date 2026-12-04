@@ -35,6 +35,9 @@ let onFailFn = () => {}
 let saveConfigFn = () => {}
 
 const INSTALL_LOG = 'dshl-logs/install.log' // 相对 HOME 的安装日志
+// 闸门场景下官方 MSI 的等待上限：正常机器 45 秒内完成；6 分钟还没回来就说明卡在授权/策略上，
+// 立刻改用免授权的用户级副本 —— 闸门必须能收尾，不能让用户一直停在「进行中」。
+const GATE_MSI_TIMEOUT_MS = 6 * 60 * 1000
 
 function initInstaller(opts = {}) {
   if (opts.HOME) HOME = opts.HOME
@@ -619,9 +622,13 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
     `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 }`,
   ].join('; ')
   const b64 = Buffer.from(outer, 'utf16le').toString('base64')
+  let execError = null
   try {
     await runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], { timeout: opts.timeoutMs || 30 * 60 * 1000 })
-  } catch { /* 超时/被杀：仍去读结果文件，读不到按"结果不可读"处理 */ }
+  } catch (err) {
+    // 超时/被杀：仍去读结果文件；读不到时下面按「提权进程超时」如实报，不能混成「用户取消」
+    execError = err
+  }
   let text = ''
   try { text = fs.readFileSync(resultFile, 'utf8').trim() } catch { /* 无结果文件 */ }
   try { fs.unlinkSync(resultFile) } catch { /* noop */ }
@@ -631,6 +638,15 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
   const result = interpretMsiResult(codeMatch ? codeMatch[1] : NaN, cancelledByUser)
   result.cleanup = cleanupMatch ? cleanupMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : []
   result.cleanupKnown = !!cleanupMatch
+  // 没拿到 ExitCode 且外层进程是被超时杀掉的 → 这是「等不到授权」，不是「用户点了取消」
+  const timedOut = !!(execError && !codeMatch
+    && (execError.killed === true || /timeout|timed out|etimedout/i.test(String(execError.message || ''))))
+  if (timedOut) {
+    result.ok = false
+    result.cancelled = false
+    result.timedOut = true
+    result.detail = `等待管理员授权超时（${Math.round((opts.timeoutMs || 30 * 60 * 1000) / 1000)} 秒未返回）`
+  }
   return result
 }
 
@@ -840,7 +856,7 @@ async function installNodeViaMsi(job, onInstallStart, opts = {}) {
     job.logLine(`官方 MSI major upgrade：v${upgradeFrom} → v${acquired.ver}（Windows Installer 会先移除旧产品再装新版本）`)
   }
   job.logLine('运行官方 Node.js 安装包（msiexec /qn，会弹出一次管理员授权）…')
-  const r = await runElevatedMsi(acquired.msiPath, msiLog)
+  const r = await runElevatedMsi(acquired.msiPath, msiLog, { timeoutMs: opts.timeoutMs })
   if (acquired.temp) { try { fs.unlinkSync(acquired.msiPath) } catch { /* noop */ } }
   job.logLine(`官方安装包结果：${r.detail}（详细日志：${msiLog}）`)
   // 清理是在提权进程里做的；只把"确实删掉了什么"如实写进日志（没发现就不占版面）。
@@ -2014,10 +2030,13 @@ async function runJob(job) {
           job.finishStage()
         } else if (plan.action === 'install-msi' || plan.action === 'upgrade-msi') {
           const isUpgrade = plan.action === 'upgrade-msi'
+          const msiOpts = isUpgrade ? { upgradeFrom: plan.from } : {}
+          // 只给闸门收紧等待上限：普通「升级 Node.js」保持 30 分钟（用户可能只是还没去点授权）
+          if (gateMode) msiOpts.timeoutMs = GATE_MSI_TIMEOUT_MS
           const r = await installNodeViaMsi(job, () => {
             job.finishStage()
             job.enterStage(stageIdx('node-ex'))
-          }, isUpgrade ? { upgradeFrom: plan.from } : {})
+          }, msiOpts)
           if (r.ok) {
             nodeBin = r.nodeBin
             job.nodeInstallMode = 'msi'
@@ -2040,10 +2059,17 @@ async function runJob(job) {
             // 机器 PATH 由 MSI 负责；用户 PATH 里的 %APPDATA%\npm（全局命令靠它才调得动）幂等确认一次
             await addToUserPath(job, [npmGlobalRoot()], { prepend: true })
           } else if (isUpgrade) {
-            // 升级失败 = 旧版本仍在原位、环境未被改动。绝不回退用户级 zip：
-            // 机器 PATH 上旧 MSI 会遮蔽用户级 Node，装了等于没装（这正是"拒绝并装第二个版本"的原因）。
-            throw new Error(`Node.js 升级失败（${r.detail}）：旧版本 v${plan.from} 仍在原位，环境未被改动。`
-              + '请重试并允许管理员授权；或先在「应用和功能」里升级/卸载 Node.js 后重试')
+            // 升级失败 = 旧版本仍在原位、环境未被改动。非闸门场景绝不回退用户级 zip：
+            // 机器 PATH 上旧 MSI 会遮蔽用户级 Node，装了等于没装（「拒绝装第二个版本」的原因）。
+            // 闸门场景例外：用户没有「先自己修好再说」这条路，改用用户级副本，
+            // 并由收尾把服务显式指向那份（settleNodeGateAfterInstall 的 pin）。
+            if (!gateMode) {
+              throw new Error(`Node.js 升级失败（${r.detail}）：旧版本 v${plan.from} 仍在原位，环境未被改动。`
+                + '请重试并允许管理员授权；或先在「应用和功能」里升级/卸载 Node.js 后重试')
+            }
+            job.logLine(`官方安装包未完成（${r.detail}）：闸门改用用户级副本（免管理员授权；服务会指向这份，不改动现有安装与 PATH 顺序）`)
+            nodeBin = await installNodeUserLevel(job, stageIdx, { force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true })
+            job.nodeInstallMode = 'zip-user'
           } else {
             // 2) 兜底：官方 MSI 用不了（策略禁止 / 用户取消授权 / 报错）→ 用户级 zip。
             //    语义保持一致（复刻 MSI 那份 npmrc → 全局包同样落在 %APPDATA%\npm），只少机器级注册。

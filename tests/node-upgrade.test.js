@@ -534,11 +534,26 @@ test('env-install.js：用户级 zip 升级走 force + keepBackupWithGlobals，�
   assert.match(envInstallSrc, /const force = opts\.force === true/, 'installNodeUserLevel 要读 force')
 })
 
-test('env-install.js：MSI 升级失败只报错，不回退用户级 zip（旧 MSI 会遮蔽，装了等于没装）', () => {
+test('env-install.js：非闸门的 MSI 升级失败只报错；闸门场景才回退用户级副本', () => {
   const seg = sliceBetween(envInstallSrc, '} else if (isUpgrade) {', '} else {', 'isUpgrade 失败分支')
+  assert.match(seg, /if \(!gateMode\) \{/, '非闸门路径要先拦在 throw 里')
   assert.match(seg, /throw new Error/, '升级失败要抛错（任务状态 failed）')
   assert.match(seg, /旧版本/, '错误信息要说清旧版本仍在原位、环境未被改动')
-  assert.doesNotMatch(seg, /installNodeUserLevel/, '升级失败分支绝不能回退用户级安装')
+  const throwAt = seg.indexOf('throw new Error')
+  const fallbackAt = seg.indexOf('installNodeUserLevel(job, stageIdx, { force: true')
+  assert.ok(fallbackAt > throwAt, '回退必须排在 throw 之后，只服务闸门')
+  assert.match(seg, /闸门改用用户级副本/, '日志要如实说明为什么改道')
+})
+
+test('env-install.js：官方 MSI 在闸门里有明确上限，超时如实报出（不混成「用户取消」）', () => {
+  assert.match(envInstallSrc, /const GATE_MSI_TIMEOUT_MS = 6 \* 60 \* 1000/, '闸门的 MSI 等待要有上限')
+  const body = sliceBetween(envInstallSrc, 'async function runElevatedMsi', '// ---------- 各阶段实现', 'runElevatedMsi')
+  assert.match(body, /opts\.timeoutMs \|\| 30 \* 60 \* 1000/, '超时可从调用方传入，缺省仍是 30 分钟')
+  assert.match(body, /result\.timedOut = true/, '超时要能被上层识别')
+  assert.match(body, /等待管理员授权超时/, '超时文案要说清卡在哪一步')
+  assert.match(body, /execError/, '要保留 exec 失败原因才能判断超时')
+  assert.match(envInstallSrc, /if \(gateMode\) msiOpts\.timeoutMs = GATE_MSI_TIMEOUT_MS/, '只有闸门收紧超时')
+  assert.match(envInstallSrc, /timeoutMs: opts\.timeoutMs/, 'installNodeViaMsi 要把超时透传给提权步骤')
 })
 
 test('env-install.js：失败/取消统一走 onFail 回调（显式升级停过服务，必须通知上层恢复）', () => {
