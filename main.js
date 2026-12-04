@@ -208,27 +208,33 @@ function recordNodeGateDone(reason) {
   log('node gate: 已通过（' + reason + '）')
 }
 
-// 闸门收尾：装完仍是旧大版本（PATH 上别人的 Node 排在前，如 nvm/Scoop）时，把服务显式指向 dshl 刚装好的那份。
-// 只有探测确认达标才记账 —— 安装任务成功不等于闸门通过。
+// 闸门收尾：安装完成后把「我们自己的那份 Node」固定下来，再按真实探测判定闸门是否通过。
+// 为什么必须固定：机器 PATH 上的旧 MSI 排在用户 PATH 前面，不固定的话下次启动又会退回旧版本
+// （就是「装了等于没装」那个坑）。只有探测确认达标才记账 —— 安装任务成功不等于闸门通过。
 async function settleNodeGateAfterInstall(snap) {
   const items = snap && snap.job && Array.isArray(snap.job.items) ? snap.job.items : []
   if (!items.includes('node')) return
   let gate = nodeGateState()
-  if (!gate.needed) { recordNodeGateDone('node ' + ((envReport && envReport.node && envReport.node.version) || '')); return }
-  if (process.platform !== 'win32') return
-  const dir = envDetect.userNodeDir()
-  const bin = dir ? path.join(dir, 'node.exe') : ''
-  if (!bin || !fs.existsSync(bin)) return
-  let version = ''
-  try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { return }
-  const major = nodeGate.majorOf(version)
-  if (major === null || major < nodeGate.TARGET_MAJOR) return
-  Config.nodePath = bin
-  try { saveConfig() } catch { /* 写不进去就保持 PATH 上的旧 Node：闸门继续拦，不放行 */ }
-  await refreshEnv(true)
-  gate = nodeGateState()
-  if (!gate.needed) { recordNodeGateDone('pinned ' + bin); return }
-  log('node gate: 已装好 Node.js ' + version + ' 但探测仍未生效，闸门保持开启')
+  if (process.platform === 'win32' && !Config.nodePath) {
+    const dir = envDetect.userNodeDir()
+    const bin = dir ? path.join(dir, 'node.exe') : ''
+    if (bin && fs.existsSync(bin)) {
+      let version = ''
+      try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { /* 读不到就不固定 */ }
+      const major = nodeGate.majorOf(version)
+      if (major !== null && major >= nodeGate.TARGET_MAJOR) {
+        Config.nodePath = bin
+        try { saveConfig() } catch { /* 写不进去就保持原样：闸门继续拦，不放行 */ }
+        await refreshEnv(true)
+        gate = nodeGateState()
+      }
+    }
+  }
+  if (!gate.needed) {
+    recordNodeGateDone('node ' + ((envReport && envReport.node && envReport.node.version) || ''))
+    return
+  }
+  log('node gate: 安装完成但探测仍未达标（Node.js ' + ((envReport && envReport.node && envReport.node.version) || '未知') + '），闸门保持开启')
 }
 
 async function afterEnvInstallDone(snap) {

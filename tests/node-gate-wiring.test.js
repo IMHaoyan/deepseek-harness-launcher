@@ -26,6 +26,8 @@ test('主进程接线：闸门模块、配置字段、启动拦截、状态推�
   assert.match(main, /nodeGate: nodeGateState\(\)/, '状态载荷要带 nodeGate')
   assert.match(main, /function recordNodeGateDone\(reason\)/, '要有闸门通过记账')
   assert.match(main, /await settleNodeGateAfterInstall\(snap\)/, '安装完成后要复核闸门')
+  // 用户级副本必须被固定下来：机器 PATH 上的旧 MSI 会遮蔽它，不固定下次就退回旧版本
+  assert.match(main, /if \(major !== null && major >= nodeGate\.TARGET_MAJOR\) \{[\s\S]{0,160}?Config\.nodePath = bin/, '装好的用户级 Node 要被固定')
 })
 
 test('handleStart：闸门判定在环境就绪判定之前，命中就返回 false', () => {
