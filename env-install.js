@@ -622,13 +622,24 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
     `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 }`,
   ].join('; ')
   const b64 = Buffer.from(outer, 'utf16le').toString('base64')
+  const timeoutMs = opts.timeoutMs || 30 * 60 * 1000
   let execError = null
-  try {
-    await runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], { timeout: opts.timeoutMs || 30 * 60 * 1000 })
-  } catch (err) {
-    // 超时/被杀：仍去读结果文件；读不到时下面按「提权进程超时」如实报，不能混成「用户取消」
-    execError = err
-  }
+  let abortChild = () => {}
+  let timedOut = false
+  const runPromise = runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], {
+    timeout: timeoutMs,
+    onAbort: (fn) => { abortChild = fn },
+  }).catch((err) => { execError = err })
+  // 不能只靠 execFile 自带 timeout：提权子进程会把 stdout 句柄交给孙进程（msiexec），
+  // 父进程被杀后回调照样挂着不返回（沙盒实测 7 分钟都不结束）。这里自己计时，到点就往下走。
+  await Promise.race([
+    runPromise,
+    new Promise((resolve) => {
+      const t = setTimeout(() => { timedOut = true; resolve() }, timeoutMs)
+      if (t && typeof t.unref === 'function') t.unref()
+    }),
+  ])
+  if (timedOut) { try { abortChild() } catch { /* noop */ } }
   let text = ''
   try { text = fs.readFileSync(resultFile, 'utf8').trim() } catch { /* 无结果文件 */ }
   try { fs.unlinkSync(resultFile) } catch { /* noop */ }
@@ -638,10 +649,8 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
   const result = interpretMsiResult(codeMatch ? codeMatch[1] : NaN, cancelledByUser)
   result.cleanup = cleanupMatch ? cleanupMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : []
   result.cleanupKnown = !!cleanupMatch
-  // 没拿到 ExitCode 且外层进程是被超时杀掉的 → 这是「等不到授权」，不是「用户点了取消」
-  const timedOut = !!(execError && !codeMatch
-    && (execError.killed === true || /timeout|timed out|etimedout/i.test(String(execError.message || ''))))
-  if (timedOut) {
+  // 超时且没拿到退出码 → 这是「等不到授权」，不是「用户点了取消」
+  if (timedOut && !codeMatch) {
     result.ok = false
     result.cancelled = false
     result.timedOut = true

@@ -552,6 +552,8 @@ test('env-install.js：官方 MSI 在闸门里有明确上限，超时如实报�
   assert.match(body, /result\.timedOut = true/, '超时要能被上层识别')
   assert.match(body, /等待管理员授权超时/, '超时文案要说清卡在哪一步')
   assert.match(body, /execError/, '要保留 exec 失败原因才能判断超时')
+  assert.match(body, /Promise\.race/, '必须自己计时：提权孙进程握着 stdout 时 execFile 的 timeout 不会回调')
+  assert.match(body, /abortChild\(\)/, '超时要主动把提权子进程杀掉')
   assert.match(envInstallSrc, /if \(gateMode\) msiOpts\.timeoutMs = GATE_MSI_TIMEOUT_MS/, '只有闸门收紧超时')
   assert.match(envInstallSrc, /timeoutMs: opts\.timeoutMs/, 'installNodeViaMsi 要把超时透传给提权步骤')
 })
