@@ -25,9 +25,12 @@ function harness({ dsh, checkOnce, pending = false, resume = true, runningAfterU
   const events = []
   const logs = []
   let running = true
+  let gateCalls = 0
   const ctx = {
     log: (m) => logs.push(String(m)),
     refreshEnv: async () => { events.push('refresh') },
+    // 闸门复核是收尾的一环（真实实现会读探测结果并记账），这里只记录调用次数
+    settleNodeGateAfterInstall: async () => { gateCalls++ },
     envReady: () => true,
     envReport: { pnpm: { status: 'ok' } },
     handleStart: async () => { events.push('start'); running = true },
@@ -58,7 +61,7 @@ function harness({ dsh, checkOnce, pending = false, resume = true, runningAfterU
     },
   }
   vm.runInNewContext(mainSrc.slice(fnStart, fnEnd) + '\n;globalThis.afterEnvInstallDone = afterEnvInstallDone', ctx)
-  return { run: (snap) => ctx.afterEnvInstallDone(snap), events, logs, ctx }
+  return { run: (snap) => ctx.afterEnvInstallDone(snap), events, logs, ctx, gateCalls: () => gateCalls }
 }
 
 test('装了 node 且被 Node 拦下：先刷新环境，再复检一次（不自动更新 DSH）', async () => {
@@ -135,4 +138,11 @@ test('串行流程：更新前服务本来就没运行，Node 装完也不擅自
   assert.equal(h.events.includes('updateNow'), false, '没有可更新版本时不触发更新')
   assert.equal(h.events.includes('start'), false, '服务原本停着，不能顺手拉起：' + h.events.join(','))
   assert.equal(h.ctx.pendingDshUpdateResume, false, 'resume 标记也要被消费')
+})
+
+test('安装收尾先复核 Node 闸门（刷新环境之后、启动服务之前）', async () => {
+  const h = harness({ dsh: { status: 'idle' } })
+  await h.run({ job: { items: ['node'], status: 'done' } })
+  assert.equal(h.gateCalls(), 1, '每次安装收尾都要复核一次闸门')
+  assert.equal(h.events[0], 'refresh', '必须先刷新环境再复核')
 })

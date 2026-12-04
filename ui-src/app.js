@@ -273,6 +273,7 @@ function showPage(name) {
 function render(state) {
   updateConsoleChrome(state);
   window._lastState = state;
+  renderNodeGate(state.nodeGate);
   window._running = !!state.running;
   window._firstRun = !!state.firstRun;
   window._pluginOpBusy = !!(state.pluginOp && state.pluginOp.busy);
@@ -3365,3 +3366,64 @@ $('envLogAuto').addEventListener('change', () => refreshEnvLog());
     renderUpdater(await cmd('updaterGetState'));
   } catch (err) { console.error('[dshl] initial state failed:', err); }
 })();
+
+// ---------- Node.js 强制迁移闸门 ----------
+// 本版本要求 Node.js 26 LTS：没升级就不启动服务，界面只留「升级」和「退出启动器」。
+function renderNodeGate(gate) {
+  const overlay = $('nodeGateOverlay');
+  if (!overlay) return;
+  const needed = !!(gate && gate.needed);
+  window._nodeGateActive = needed;
+  overlay.classList.toggle('hidden', !needed);
+  if (!needed) return;
+  const target = gate.targetMajor || 26;
+  const version = (window._lastState && window._lastState.version) || '';
+  $('nodeGateTitle').textContent = '本版本要求先升级 Node.js ' + target + ' LTS';
+  $('nodeGateBody').textContent = [
+    '当前 Node.js：v' + (gate.current || '未知') + '。'
+      + '启动器已升级到' + (version ? ' v' + version : '本版本') + '，本版本要求 Node.js ' + target + ' LTS：不升级就无法启动 DSH 服务。',
+    '升级会先停止服务，完成后自动恢复；官方 MSI 安装需要一次管理员授权，被系统策略禁止时自动改用免授权的用户级副本（不动你现有的 Node 安装）。',
+  ].join('\n');
+  const btn = $('btnNodeGateUpgrade');
+  if (btn) btn.textContent = '升级到 Node.js ' + target + ' LTS';
+}
+
+async function startNodeGateUpgrade() {
+  const btn = $('btnNodeGateUpgrade');
+  const hint = $('nodeGateHint');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  if (hint) hint.textContent = '正在启动升级…';
+  const r = await cmd('envInstall', { items: ['node'], forceNodeInstall: true, nodeUpgrade: true, nodeGate: true });
+  if (r && r.ok === false) {
+    btn.disabled = false;
+    if (hint) hint.textContent = r.error || '升级没能启动，请重试';
+    return;
+  }
+  void pollNodeGateJob();
+}
+
+async function pollNodeGateJob() {
+  if (!window._nodeGateActive) return;
+  const box = $('nodeGateProgress');
+  const hint = $('nodeGateHint');
+  const btn = $('btnNodeGateUpgrade');
+  const s = await cmd('envGetState');
+  const job = s && s.job;
+  if (job) {
+    const tail = (s.log || []).slice(-4).map((e) => (typeof e === 'object' && e.line != null ? String(e.line) : String(e)));
+    if (box) {
+      box.classList.remove('hidden');
+      box.textContent = [ '状态：' + (job.status === 'running' ? '进行中' : job.status === 'done' ? '已完成' : '已中止') ].concat(tail).join('\n');
+    }
+    if (job.status === 'running') { setTimeout(() => { void pollNodeGateJob(); }, 1200); return; }
+    if (job.status === 'done') { if (hint) hint.textContent = '升级完成，正在启动服务…'; return; }
+    if (btn) btn.disabled = false;
+    if (hint) hint.textContent = job.error || '升级未完成：可以重试，也可以先退出启动器';
+    return;
+  }
+  setTimeout(() => { void pollNodeGateJob(); }, 1200);
+}
+
+$('btnNodeGateUpgrade').addEventListener('click', () => { void startNodeGateUpgrade(); });
+$('btnNodeGateQuit').addEventListener('click', () => { void cmd('exit'); });

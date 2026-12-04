@@ -1930,6 +1930,9 @@ async function runJob(job) {
         const targetMajor = Number((job.opts && job.opts.targetNodeMajor) || Config.nodeMajor) || envDetect.DEFAULT_NODE_MAJOR
         const versionManager = detectVersionManagerSafe()
         const upgradeRequested = !!(job.opts && job.opts.nodeUpgrade)
+        // 强制迁移闸门：没有"dshl 可升级的受管安装"时也必须能过关 —— 改用自己的用户级副本，
+        // 不动用户现有的 Node（nvm/Scoop/便携 zip），也不改 PATH 顺序。
+        const gateMode = !!(job.opts && job.opts.nodeGate)
         let plan
         if (upgradeRequested) {
           // 显式升级（用户在环境页点了「升级到 Node.js 24 LTS」）：事实一律现读（界面可能已过期），
@@ -1945,12 +1948,19 @@ async function runJob(job) {
             range: engineRange,
           })
           if (!up) {
-            throw new Error(`未检测到可升级的 Node.js 安装（可能已满足 ${engineRange}，或不是 dshl 管理的安装）；请刷新环境页后重试`)
+            if (!gateMode) {
+              throw new Error(`未检测到可升级的 Node.js 安装（可能已满足 ${engineRange}，或不是 dshl 管理的安装）；请刷新环境页后重试`)
+            }
+            job.logLine('闸门：没有受管的 Node 安装可升级，改用 dshl 自己的用户级 Node.js（不动你现有的 Node 与 PATH 顺序）')
           }
-          plan = up.mode === 'msi'
-            ? { action: 'upgrade-msi', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
-            : { action: 'upgrade-user', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
-          job.logLine(`收到升级请求：Node.js v${up.from} → 满足 ${engineRange} 的版本（${up.mode === 'msi' ? '官方 MSI major upgrade，需一次管理员授权' : '用户级 zip 目录替换，免管理员授权'}）`)
+          plan = !up
+            ? { action: 'install-user', reason: 'gate-fallback', range: engineRange, targetMajor }
+            : up.mode === 'msi'
+              ? { action: 'upgrade-msi', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
+              : { action: 'upgrade-user', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
+          if (up) {
+            job.logLine(`收到升级请求：Node.js v${up.from} → 满足 ${engineRange} 的版本（${up.mode === 'msi' ? '官方 MSI major upgrade，需一次管理员授权' : '用户级 zip 目录替换，免管理员授权'}）`)
+          }
         } else {
           plan = decideNodeInstallPlan({
             mode,
@@ -1970,6 +1980,11 @@ async function runJob(job) {
         if (job.nodePlan && job.nodePlan.otherGlobals.length) {
           const list = job.nodePlan.otherGlobals
           job.logLine(`该目录下另有 ${list.length} 个全局包（不迁移：跨 Node 大版本时原生模块 ABI 会变）：${list.slice(0, 8).join('、')}${list.length > 8 ? ' 等' : ''}`)
+        }
+        // 闸门模式下"拒绝"不能变成死路：改用自己的用户级副本，用户永远有可完成的路
+        if (plan.action === 'refuse' && gateMode) {
+          job.logLine(`闸门兜底：${plan.reason} → 改用 dshl 自己的用户级 Node.js（免管理员授权，不改动现有安装与 PATH）`)
+          plan = { action: 'install-user', reason: 'gate-fallback', range: engineRange, targetMajor }
         }
         if (plan.action === 'refuse') {
           if (plan.reason === 'msi-broken') {
@@ -2050,10 +2065,15 @@ async function runJob(job) {
           job.logLine(`Node.js 升级完成：v${plan.from} → v${afterVersion}（用户级 zip，满足 ${engineRange}）`)
         } else {
           // install-user：版本管理器在场（不与它争 PATH）或显式配置成用户级
-          job.logLine(plan.reason.startsWith('version-manager-')
-            ? `检测到版本管理器 ${plan.reason.replace('version-manager-', '')}：改走用户级安装，避免与它争 PATH`
-            : '按配置走用户级安装')
-          nodeBin = await installNodeUserLevel(job, stageIdx)
+          const gateFallback = plan.reason === 'gate-fallback'
+          job.logLine(gateFallback
+            ? '闸门：安装 dshl 自己的 Node.js（用户级 zip，免管理员授权）'
+            : plan.reason.startsWith('version-manager-')
+              ? `检测到版本管理器 ${plan.reason.replace('version-manager-', '')}：改走用户级安装，避免与它争 PATH`
+              : '按配置走用户级安装')
+          nodeBin = await gateFallback
+            ? await installNodeUserLevel(job, stageIdx, { force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true })
+            : await installNodeUserLevel(job, stageIdx)
           job.nodeInstallMode = 'zip-user'
         }
         job.logLine(`Node.js 就绪：${nodeBin}（方式：${job.nodeInstallMode}）`)

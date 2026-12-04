@@ -14,6 +14,7 @@ const { pathToFileURL } = require('url')
 const semver = require('semver')
 const envDetect = require('./env-detect')
 const envInstall = require('./env-install')
+const nodeGate = require('./node-gate')
 const updater = require('./updater')
 const dshUpdater = require('./dsh-update')
 const { redact } = require('./redact')
@@ -138,7 +139,7 @@ const OFFLINE_HTML = path.join(WWWROOT, 'offline.html')
 // ---------- 配置 ----------
 let consoleSurfaceHandle = null
 let updateWindowHandle = null
-const Config = { consoleZoom: 100, webZoom: 100, theme: 'light', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
+const Config = { consoleZoom: 100, webZoom: 100, theme: 'light', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
 // 默认接收端在配置对象之外赋值：Config 这一行会被测试按源码片段求值，不能引用外部常量。
 Config.usageStatsUrl = USAGE_STATS_URL
 let firstRun = false
@@ -171,6 +172,8 @@ let envRefreshSeq = 0
 let envForceRefreshInFlight = false
 // 显式「升级 Node.js」任务是否停过服务：失败/取消后要负责把服务拉回来（成功路径由 onDone 自动启动）
 let nodeUpgradeRestartPending = false
+// 闸门通知只在本次运行里发一次，避免每次启动尝试都弹
+let nodeGateNotified = false
 // 串行流程：用户点了「升级 Node 并更新 DSH」。Node 安装成功后不先启动服务，直接继续 DSH 更新；
 // 失败/取消时清掉，避免下一次普通安装完成后误触发一次 DSH 更新。
 let pendingDshUpdateAfterNode = false
@@ -183,10 +186,55 @@ let pendingDshUpdateResume = false
  * 抽成顶层函数是为了可测试：用桩执行它就能验证顺序、条件与"不自动更新 DSH"。
  * @param {{job?:{items?:string[],silent?:boolean}}|null} snap envInstall.getJob() 的快照
  */
+// ---------- Node.js 强制迁移闸门 ----------
+// 升到闸门版本后，Node.js < 26 的机器必须先升级才能启动服务：界面只留「升级」和「退出启动器」两条路。
+function nodeGateState() {
+  const n = envReport && envReport.node
+  return nodeGate.decision({
+    selftest: SELF_TEST,
+    launcherVersion: app.getVersion(),
+    nodeVersion: (n && n.version) || '',
+    nodeStatus: (n && n.status) || '',
+    doneVersion: Config.nodeGateDone,
+    nodePath: Config.nodePath,
+  })
+}
+
+function recordNodeGateDone(reason) {
+  if (Config.nodeGateDone === nodeGate.GATE_VERSION) return
+  Config.nodeGateDone = nodeGate.GATE_VERSION
+  try { saveConfig() } catch { /* 记账失败不改变结论：下次启动再拦一次（宁可多拦，不放行） */ }
+  log('node gate: 已通过（' + reason + '）')
+}
+
+// 闸门收尾：装完仍是旧大版本（PATH 上别人的 Node 排在前，如 nvm/Scoop）时，把服务显式指向 dshl 刚装好的那份。
+// 只有探测确认达标才记账 —— 安装任务成功不等于闸门通过。
+async function settleNodeGateAfterInstall(snap) {
+  const items = snap && snap.job && Array.isArray(snap.job.items) ? snap.job.items : []
+  if (!items.includes('node')) return
+  let gate = nodeGateState()
+  if (!gate.needed) { recordNodeGateDone('node ' + ((envReport && envReport.node && envReport.node.version) || '')); return }
+  if (process.platform !== 'win32') return
+  const dir = envDetect.userNodeDir()
+  const bin = dir ? path.join(dir, 'node.exe') : ''
+  if (!bin || !fs.existsSync(bin)) return
+  let version = ''
+  try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { return }
+  const major = nodeGate.majorOf(version)
+  if (major === null || major < nodeGate.TARGET_MAJOR) return
+  Config.nodePath = bin
+  try { saveConfig() } catch { /* 写不进去就保持 PATH 上的旧 Node：闸门继续拦，不放行 */ }
+  await refreshEnv(true)
+  gate = nodeGateState()
+  if (!gate.needed) { recordNodeGateDone('pinned ' + bin); return }
+  log('node gate: 已装好 Node.js ' + version + ' 但探测仍未生效，闸门保持开启')
+}
+
 async function afterEnvInstallDone(snap) {
   // 安装完成后：重新探测环境，就绪则自动启动服务并弹出 DSH 独立窗口；
   // 若探测暂未就绪（竞态/文件延迟），由 onTick 补启动。
   await refreshEnv(true)
+  await settleNodeGateAfterInstall(snap)
   // 串行流程标记只消费一次：无论后续成功与否，都不能让它影响下一次普通安装。
   const queuedDshUpdate = pendingDshUpdateAfterNode
   const queuedResume = pendingDshUpdateResume
@@ -584,6 +632,8 @@ function applyConfigJson(cfg) {
   if (Number.isInteger(cfg.webWindowX) && Number.isInteger(cfg.webWindowY)) { Config.webWindowX = cfg.webWindowX; Config.webWindowY = cfg.webWindowY }
   if (typeof cfg.harnessRoot === 'string' && cfg.harnessRoot) Config.harnessRoot = cfg.harnessRoot
   if (typeof cfg.nodePath === 'string' && cfg.nodePath) Config.nodePath = cfg.nodePath
+  // Node.js 强制迁移闸门：记住这道闸门已通过，避免每次启动都重新拦一遍
+  if (typeof cfg.nodeGateDone === 'string') Config.nodeGateDone = cfg.nodeGateDone
   if (typeof cfg.dshVersion === 'string' && cfg.dshVersion) Config.dshVersion = cfg.dshVersion
   if (typeof cfg.pnpmVersion === 'string' && cfg.pnpmVersion) Config.pnpmVersion = cfg.pnpmVersion
   if (cfg.dshChannel === 'alpha' || cfg.dshChannel === 'latest') Config.dshChannel = cfg.dshChannel
@@ -6507,6 +6557,22 @@ async function handleStart(allowDuringUpdate = false) {
   if (!envReport) {
     try { envReport = await envDetect.detectEnv(false) } catch { /* 保持 null */ }
   }
+  // 强制迁移闸门：本版本要求 Node.js 26 LTS；没升级就不启动服务（通知只发一次，别反复打扰）
+  const gate = nodeGateState()
+  if (gate.needed) {
+    startWhenReady = true
+    log(`node gate: 拦住启动 —— 当前 Node.js v${gate.current}，要求 ${gate.targetMajor} LTS`)
+    if (!SELF_TEST) {
+      showConsolePage('main')
+      if (!nodeGateNotified) {
+        nodeGateNotified = true
+        notify('DeepSeek Harness', `本版本要求先把 Node.js 升到 ${gate.targetMajor} LTS（当前 v${gate.current}），控制台已打开`, undefined, 'service')
+      }
+    }
+    broadcastState()
+    return false
+  }
+
   if (!envReady()) {
     startWhenReady = true
     log('environment not ready, start skipped（控制台"运行环境"页可一键安装；就绪后自动补启动）')
@@ -8264,6 +8330,8 @@ function stateJson() {
     webZoom: Config.webZoom,
     theme: Config.theme,
     env: envDetect.envSummary(envReport),
+    // Node.js 强制迁移闸门：needed=true 时界面只留「升级」和「退出启动器」
+    nodeGate: nodeGateState(),
     // 升级代价预判（只读）：目标版本下哪些插件会被 DSH 门禁拒绝；没有待升级版本时为 null
     // nodeUpgradeAvailable：控制台据此决定「打开运行环境」按钮是否真的能落到升级入口上
     // （与更新窗口的 updateStateSnapshot 同源，两条数据链都必须带）。

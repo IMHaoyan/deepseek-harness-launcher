@@ -1,0 +1,74 @@
+// tests/node-gate-wiring.test.js — 闸门接线：主进程拦住启动、界面只留升级/退出
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const root = path.join(__dirname, '..')
+const read = (p) => fs.readFileSync(path.join(root, p), 'utf8').replace(/\r\n/g, '\n')
+const main = read('main.js')
+const app = read('ui-src/app.js')
+const html = read('ui-src/index.html')
+const builtHtml = read('wwwroot/index.html')
+
+test('主进程接线：闸门模块、配置字段、启动拦截、状态推送、装完收尾', () => {
+  assert.match(main, /const nodeGate = require\('\.\/node-gate'\)/, '要引入闸门模块')
+  assert.match(main, /nodeGateDone: ''/, 'Config 要有闸门记账字段')
+  assert.match(main, /if \(typeof cfg\.nodeGateDone === 'string'\) Config\.nodeGateDone = cfg\.nodeGateDone/, '配置要能读回记账')
+  assert.match(main, /nodeGate: nodeGateState\(\)/, '状态载荷要带 nodeGate')
+  assert.match(main, /function recordNodeGateDone\(reason\)/, '要有闸门通过记账')
+  assert.match(main, /await settleNodeGateAfterInstall\(snap\)/, '安装完成后要复核闸门')
+})
+
+test('handleStart：闸门判定在环境就绪判定之前，命中就返回 false', () => {
+  const start = main.indexOf('async function handleStart(allowDuringUpdate = false) {')
+  assert.ok(start > 0, '找不到 handleStart')
+  const body = main.slice(start, start + 2200)
+  const gateAt = body.indexOf('const gate = nodeGateState()')
+  const readyAt = body.indexOf('if (!envReady()) {')
+  assert.ok(gateAt > 0, 'handleStart 里要判闸门')
+  assert.ok(readyAt > gateAt, '闸门必须排在环境就绪判定之前')
+  assert.match(body, /if \(gate\.needed\) \{[\s\S]{0,400}?return false/, '命中闸门必须拒绝启动服务')
+})
+
+test('nodeGateState 用真实探测结果驱动判定（切片执行）', () => {
+  const start = main.indexOf('function nodeGateState()')
+  const end = main.indexOf('function recordNodeGateDone(reason)')
+  assert.ok(start > 0 && end > start, '找不到 nodeGateState')
+  const src = main.slice(start, end)
+  const factory = new Function('envReport', 'Config', 'nodeGate', 'SELF_TEST', 'app',
+    src + '\nreturn nodeGateState()')
+  const nodeGate = require('../node-gate')
+  const appStub = { getVersion: () => '1.4.20-alpha.2' }
+  const on24 = factory({ node: { status: 'ok', version: '24.22.3' } }, { nodeGateDone: '', nodePath: '' }, nodeGate, false, appStub)
+  assert.equal(on24.needed, true, 'Node 24 的机器要被拦')
+  const on26 = factory({ node: { status: 'ok', version: '26.13.1' } }, { nodeGateDone: '', nodePath: '' }, nodeGate, false, appStub)
+  assert.equal(on26.needed, false, 'Node 26 的机器不受影响')
+  const done = factory({ node: { status: 'ok', version: '24.22.3' } }, { nodeGateDone: '1.4.20-alpha.2', nodePath: '' }, nodeGate, false, appStub)
+  assert.equal(done.needed, false, '已通过的机器不再拦')
+  const pinned = factory({ node: { status: 'ok', version: '24.22.3' } }, { nodeGateDone: '', nodePath: 'C:/node/node.exe' }, nodeGate, false, appStub)
+  assert.equal(pinned.needed, false, '显式指定 nodePath 的不强制')
+})
+
+test('界面接线：闸门页不可绕过，只提供升级与退出两条路', () => {
+  assert.match(html, /id="nodeGateOverlay"/, '控制台要有闸门遮罩')
+  assert.match(html, /id="btnNodeGateUpgrade"/, '要有升级按钮')
+  assert.match(html, /id="btnNodeGateQuit"/, '要有退出启动器')
+  assert.match(app, /renderNodeGate\(state\.nodeGate\)/, '每次状态推送都要渲染闸门')
+  assert.match(app, /cmd\('envInstall', \{ items: \['node'\], forceNodeInstall: true, nodeUpgrade: true, nodeGate: true \}\)/, '升级走真实的 Node 升级通道，并带上闸门标记（没受管安装时改用自己的用户级副本）')
+  assert.match(app, /\$\('btnNodeGateQuit'\)\.addEventListener\('click', \(\) => \{ void cmd\('exit'\); \}\)/, '退出走真实退出通道')
+})
+
+test('构建产物同步：wwwroot 里也带闸门页', () => {
+  assert.ok(builtHtml.includes('id="nodeGateOverlay"'), 'wwwroot/index.html 要同步')
+  const builtApp = read('wwwroot/app.js')
+  assert.match(builtApp, /renderNodeGate\(state\.nodeGate\)/, 'wwwroot/app.js 要同步')
+})
+
+test('没有受管安装时闸门有兜底：改用自己的用户级副本，绝不留死路', () => {
+  const envInstall = read('env-install.js')
+  assert.match(envInstall, /const gateMode = !!\(job\.opts && job\.opts\.nodeGate\)/, '安装侧要认闸门标记')
+  assert.match(envInstall, /gate-fallback/, '要有闸门兜底计划')
+  assert.match(envInstall, /installNodeUserLevel\(job, stageIdx, \{ force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true \}\)/, '兜底必须强制装目标大版本（否则会复用现有的 24）')
+})

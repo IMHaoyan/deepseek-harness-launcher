@@ -1334,3 +1334,20 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 @media (prefers-reduced-motion: reduce) {
   .dsh-upd-progress .upd-p-step.current::after { animation: none; }
 }
+
+/* Node.js 强制迁移闸门（不可关闭的模态） */
+.node-gate { width: 480px; max-width: 92vw; }
+.node-gate .modal-body { line-height: 1.7; white-space: pre-wrap; }
+.node-gate-progress {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--ghost-hover);
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  max-height: 108px;
+  overflow: auto;
+}
+.node-gate-hint { margin-top: 8px; font-size: 12px; color: var(--text-secondary); min-height: 16px; }
+
