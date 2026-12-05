@@ -35,9 +35,7 @@ let onFailFn = () => {}
 let saveConfigFn = () => {}
 
 const INSTALL_LOG = 'dshl-logs/install.log' // 相对 HOME 的安装日志
-// 闸门场景下官方 MSI 的等待上限：正常机器 45 秒内完成；6 分钟还没回来就说明卡在授权/策略上，
-// 立刻改用免授权的用户级副本 —— 闸门必须能收尾，不能让用户一直停在「进行中」。
-const GATE_MSI_TIMEOUT_MS = 6 * 60 * 1000
+
 
 function initInstaller(opts = {}) {
   if (opts.HOME) HOME = opts.HOME
@@ -1968,30 +1966,30 @@ async function runJob(job) {
         const gateMode = !!(job.opts && job.opts.nodeGate)
         let plan
         if (upgradeRequested) {
-          // 显式升级（用户在环境页点了「升级到 Node.js 24 LTS」）：事实一律现读（界面可能已过期），
-          // 只升"由 dshl 安装方式管理"的那份 Node —— 与探测侧 decideNodeUpgrade 同一套判据。
-          const userNode = installedMsi ? null : await readUserNodeForUpgrade(job)
-          const up = envDetect.decideNodeUpgrade({
-            platform: process.platform,
-            installedMsi,
-            node: { status: nodeOk ? 'ok' : (detectedNode ? 'tooOld' : 'missing'), version: nodeVersion, path: detectedNode ? detectedNode.path : null },
-            userNode,
-            versionManager,
-            targetMajor,
-            range: engineRange,
-          })
-          if (!up) {
-            if (!gateMode) {
+          if (gateMode) {
+            // 闸门：直接装自己的用户级副本，完全不碰官方安装包 —— 免管理员授权、不受 MSI 策略影响、
+            // 也不会因为等安装包而卡住；系统里那份 Node 与 PATH 顺序一律不动。
+            plan = { action: 'install-user', reason: 'gate-user-only', range: engineRange, targetMajor }
+            job.logLine(`闸门：直接安装用户级 Node.js（免管理员授权；满足 ${engineRange}；不改动现有安装与 PATH 顺序）`)
+          } else {
+            // 显式升级（用户在环境页点了「升级到 Node.js 24 LTS」）：事实一律现读（界面可能已过期），
+            // 只升"由 dshl 安装方式管理"的那份 Node —— 与探测侧 decideNodeUpgrade 同一套判据。
+            const userNode = installedMsi ? null : await readUserNodeForUpgrade(job)
+            const up = envDetect.decideNodeUpgrade({
+              platform: process.platform,
+              installedMsi,
+              node: { status: nodeOk ? 'ok' : (detectedNode ? 'tooOld' : 'missing'), version: nodeVersion, path: detectedNode ? detectedNode.path : null },
+              userNode,
+              versionManager,
+              targetMajor,
+              range: engineRange,
+            })
+            if (!up) {
               throw new Error(`未检测到可升级的 Node.js 安装（可能已满足 ${engineRange}，或不是 dshl 管理的安装）；请刷新环境页后重试`)
             }
-            job.logLine('闸门：没有受管的 Node 安装可升级，改用 dshl 自己的用户级 Node.js（不动你现有的 Node 与 PATH 顺序）')
-          }
-          plan = !up
-            ? { action: 'install-user', reason: 'gate-fallback', range: engineRange, targetMajor }
-            : up.mode === 'msi'
+            plan = up.mode === 'msi'
               ? { action: 'upgrade-msi', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
               : { action: 'upgrade-user', reason: up.reason, from: up.from, targetMajor: up.targetMajor, range: engineRange }
-          if (up) {
             job.logLine(`收到升级请求：Node.js v${up.from} → 满足 ${engineRange} 的版本（${up.mode === 'msi' ? '官方 MSI major upgrade，需一次管理员授权' : '用户级 zip 目录替换，免管理员授权'}）`)
           }
         } else {
@@ -2013,11 +2011,6 @@ async function runJob(job) {
         if (job.nodePlan && job.nodePlan.otherGlobals.length) {
           const list = job.nodePlan.otherGlobals
           job.logLine(`该目录下另有 ${list.length} 个全局包（不迁移：跨 Node 大版本时原生模块 ABI 会变）：${list.slice(0, 8).join('、')}${list.length > 8 ? ' 等' : ''}`)
-        }
-        // 闸门模式下"拒绝"不能变成死路：改用自己的用户级副本，用户永远有可完成的路
-        if (plan.action === 'refuse' && gateMode) {
-          job.logLine(`闸门兜底：${plan.reason} → 改用 dshl 自己的用户级 Node.js（免管理员授权，不改动现有安装与 PATH）`)
-          plan = { action: 'install-user', reason: 'gate-fallback', range: engineRange, targetMajor }
         }
         if (plan.action === 'refuse') {
           if (plan.reason === 'msi-broken') {
@@ -2048,8 +2041,6 @@ async function runJob(job) {
         } else if (plan.action === 'install-msi' || plan.action === 'upgrade-msi') {
           const isUpgrade = plan.action === 'upgrade-msi'
           const msiOpts = isUpgrade ? { upgradeFrom: plan.from } : {}
-          // 只给闸门收紧等待上限：普通「升级 Node.js」保持 30 分钟（用户可能只是还没去点授权）
-          if (gateMode) msiOpts.timeoutMs = GATE_MSI_TIMEOUT_MS
           const r = await installNodeViaMsi(job, () => {
             job.finishStage()
             job.enterStage(stageIdx('node-ex'))
@@ -2076,17 +2067,10 @@ async function runJob(job) {
             // 机器 PATH 由 MSI 负责；用户 PATH 里的 %APPDATA%\npm（全局命令靠它才调得动）幂等确认一次
             await addToUserPath(job, [npmGlobalRoot()], { prepend: true })
           } else if (isUpgrade) {
-            // 升级失败 = 旧版本仍在原位、环境未被改动。非闸门场景绝不回退用户级 zip：
+            // 升级失败 = 旧版本仍在原位、环境未被改动。绝不回退用户级 zip：
             // 机器 PATH 上旧 MSI 会遮蔽用户级 Node，装了等于没装（「拒绝装第二个版本」的原因）。
-            // 闸门场景例外：用户没有「先自己修好再说」这条路，改用用户级副本，
-            // 并由收尾把服务显式指向那份（settleNodeGateAfterInstall 的 pin）。
-            if (!gateMode) {
-              throw new Error(`Node.js 升级失败（${r.detail}）：旧版本 v${plan.from} 仍在原位，环境未被改动。`
-                + '请重试并允许管理员授权；或先在「应用和功能」里升级/卸载 Node.js 后重试')
-            }
-            job.logLine(`官方安装包未完成（${r.detail}）：闸门改用用户级副本（免管理员授权；服务会指向这份，不改动现有安装与 PATH 顺序）`)
-            nodeBin = await installNodeUserLevel(job, stageIdx, { force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true })
-            job.nodeInstallMode = 'zip-user'
+            throw new Error(`Node.js 升级失败（${r.detail}）：旧版本 v${plan.from} 仍在原位，环境未被改动。`
+              + '请重试并允许管理员授权；或先在「应用和功能」里升级/卸载 Node.js 后重试')
           } else {
             // 2) 兜底：官方 MSI 用不了（策略禁止 / 用户取消授权 / 报错）→ 用户级 zip。
             //    语义保持一致（复刻 MSI 那份 npmrc → 全局包同样落在 %APPDATA%\npm），只少机器级注册。
@@ -2108,7 +2092,7 @@ async function runJob(job) {
           job.logLine(`Node.js 升级完成：v${plan.from} → v${afterVersion}（用户级 zip，满足 ${engineRange}）`)
         } else {
           // install-user：版本管理器在场（不与它争 PATH）或显式配置成用户级
-          const gateFallback = plan.reason === 'gate-fallback'
+          const gateFallback = plan.reason === 'gate-user-only'
           job.logLine(gateFallback
             ? '闸门：安装 dshl 自己的 Node.js（用户级 zip，免管理员授权）'
             : plan.reason.startsWith('version-manager-')

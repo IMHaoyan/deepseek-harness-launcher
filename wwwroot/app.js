@@ -3382,7 +3382,7 @@ function renderNodeGate(gate) {
   $('nodeGateBody').textContent = [
     '当前 Node.js：v' + (gate.current || '未知') + '。'
       + '启动器已升级到' + (version ? ' v' + version : '本版本') + '，本版本要求 Node.js ' + target + ' LTS：不升级就无法启动 DSH 服务。',
-    '升级会先停止服务，完成后自动恢复；官方 MSI 安装需要一次管理员授权，被系统策略禁止时自动改用免授权的用户级副本（不动你现有的 Node 安装）。',
+    '升级会先停止服务，完成后自动恢复。安装的是 dshl 自带的 Node.js（免管理员授权），不改动系统里现有的 Node 安装与 PATH 顺序。',
   ].join('\n');
   const btn = $('btnNodeGateUpgrade');
   if (btn) btn.textContent = '升级到 Node.js ' + target + ' LTS';

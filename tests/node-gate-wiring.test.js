@@ -78,9 +78,9 @@ test('构建产物同步：wwwroot 里也带闸门页', () => {
   assert.match(builtApp, /renderNodeGate\(state\.nodeGate\)/, 'wwwroot/app.js 要同步')
 })
 
-test('没有受管安装时闸门有兜底：改用自己的用户级副本，绝不留死路', () => {
+test('闸门直接装用户级副本：不碰 MSI，也绝不留死路', () => {
   const envInstall = read('env-install.js')
   assert.match(envInstall, /const gateMode = !!\(job\.opts && job\.opts\.nodeGate\)/, '安装侧要认闸门标记')
-  assert.match(envInstall, /gate-fallback/, '要有闸门兜底计划')
+  assert.match(envInstall, /reason: 'gate-user-only'/, '闸门的计划必须是直接装用户级副本')
   assert.match(envInstall, /installNodeUserLevel\(job, stageIdx, \{ force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true \}\)/, '兜底必须强制装目标大版本（否则会复用现有的 24）')
 })
