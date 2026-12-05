@@ -597,18 +597,15 @@ function missingEnvItems(env) {
 async function startNodeUpgrade() {
   const up = (window._envSummary && window._envSummary.nodeUpgrade) || {};
   const targetMajor = up.targetMajor || 26;
-  const msi = up.mode === 'msi';
   const ok = await confirmDialog({
     title: `升级 Node.js 到 ${targetMajor} LTS？`,
     body: '升级会先停止 DSH 服务（升级期间服务不可用），完成后自动恢复；若升级失败，也会尝试自动恢复服务。\n\n'
-      + (msi
-        ? `本次升级需要一次管理员授权（UAC 确认）：Windows Installer 会先移除旧版本再安装 Node.js ${targetMajor} LTS（major upgrade）；全局包在 %APPDATA%\\npm，不受影响。`
-        : `本次升级无需管理员授权：下载官方发行包替换当前安装目录${up.dir ? `（${up.dir}）` : ''}；其他全局包不会被迁移，旧目录会保留备份。`),
+      + `本次无需管理员授权：为 dshl 安装一份 Node.js ${targetMajor}，不改动系统里现有的 Node 安装与 PATH 顺序；全局包仍落在 %APPDATA%\\npm。`,
     confirmText: '开始升级',
     danger: true,
   });
   if (!ok) return;
-  const r = await cmd('envInstall', { items: ['node'], forceNodeInstall: true, nodeUpgrade: true });
+  const r = await cmd('envInstall', { items: ['node'], forceNodeInstall: true, nodeUpgrade: true, nodeInstallMode: 'user' });
   if (!r || r.ok === false) {
     showConsoleToast('✕ Node.js 升级启动失败：' + ((r && r.error) || '无响应，请查看日志'));
     return;
@@ -676,7 +673,7 @@ function renderEnvSummary(env) {
     const badge = n.status === 'ok' ? 'ok' : n.status === 'tooOld' ? 'warn' : 'bad';
     const version = n.version ? `v${n.version}` : '';
     const detail = n.status === 'ok'
-      ? (n.source === 'user' ? '用户级安装' : n.source === 'managed' ? '托管安装' : n.source === 'config' ? '手动指定' : '系统检测') + (n.path ? ` · ${n.path}` : '')
+      ? (n.source === 'user' ? '用户级安装' : n.source === 'managed' ? '托管安装' : n.source === 'config' ? '手动指定' : n.source === 'gate-pin' ? '由启动器安装' : '系统检测') + (n.path ? ` · ${n.path}` : '')
       : n.status === 'tooOld' ? `版本过低（需要 ${env.engineRange || '22.19+/24+'}）${n.path ? ' · ' + n.path : ''}`
       : n.path ? `配置的路径不可用：${n.path}` : '未检测到 Node.js';
     // 升级卡存在时 Node 卡不再给安装入口：真实动作会走官方 MSI major upgrade（需管理员授权），

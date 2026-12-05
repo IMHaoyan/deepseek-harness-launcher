@@ -542,10 +542,10 @@ test('env-install.js：MSI 升级失败只报错，不回退用户级 zip（旧 
 })
 
 test('env-install.js：闸门直接装用户级副本，完全不碰官方安装包', () => {
-  const seg = sliceBetween(envInstallSrc, 'if (gateMode) {', '} else {', '闸门分支')
-  assert.match(seg, /plan = \{ action: 'install-user', reason: 'gate-user-only'/, '闸门计划必须是 install-user')
+  const seg = sliceBetween(envInstallSrc, 'if (preferUserLevel) {', '} else {', '闸门分支')
+  assert.match(seg, /plan = \{ action: 'install-user', reason: gateMode \? 'gate-user-only' : 'user-requested'/, '闸门/显式升级计划必须是 install-user')
   assert.doesNotMatch(seg, /upgrade-msi|install-msi|runElevatedMsi|acquireNodeMsi/, '闸门不得引用 MSI 相关步骤')
-  assert.match(envInstallSrc, /plan\.reason === 'gate-user-only'/, 'install-user 分支要为闸门强制安装目标大版本')
+  assert.match(envInstallSrc, /plan\.reason === 'gate-user-only' \|\| plan\.reason === 'user-requested'/, 'install-user 分支要为强制升级装上目标大版本')
   assert.doesNotMatch(envInstallSrc, /GATE_MSI_TIMEOUT_MS/, '闸门不再依赖 MSI，超时常量应已移除')
 })
 
@@ -580,7 +580,7 @@ test('ui-src/app.js 与 wwwroot/app.js：升级入口四段齐全，且两份产
     assert.match(src, /升级 Node\.js 到 \$\{targetMajor\} LTS？/, `${name} 确认框标题要与目标版本一致`)
     assert.match(src, /需一次管理员授权/, `${name} msi 模式要点明需要管理员授权`)
     // ③ payload：只声明"升级 Node"，mode（msi / user）由主进程探测
-    assert.match(src, /cmd\('envInstall', \{ items: \['node'\], forceNodeInstall: true, nodeUpgrade: true \}\)/,
+    assert.match(src, /cmd\('envInstall', \{ items: \['node'\], forceNodeInstall: true, nodeUpgrade: true, nodeInstallMode: 'user' \}\)/,
       `${name} 的升级 payload 与后端约定不一致`)
     // ④ 启动失败要让用户看到 error（不能点了没反应）
     assert.match(src, /r\.ok === false/, `${name} 要处理启动失败回执`)

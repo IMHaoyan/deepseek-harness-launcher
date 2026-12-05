@@ -17,9 +17,10 @@ function majorOf(version) {
 
 /**
  * 是否需要拦下服务启动。
- * 只在"环境本来能用、但 Node 大版本落后"时拦：Node 缺失/太旧本来就走一键安装（装的就是 26），
- * 没必要拦两次；用户显式指定 nodePath 属于自己接管，不强制。
- * @param {{launcherVersion?:string, gateVersion?:string, nodeVersion?:string, nodeStatus?:string, doneVersion?:string, nodePath?:string, selftest?:boolean, targetMajor?:number}} input
+ * 只看"当前生效的 Node 大版本"：只要落后就拦（不因"以前通过过"放行 —— 否则用户删掉
+ * 用户级副本后服务会静默退回旧版本）。Node 缺失/太旧本来就走一键安装；
+ * 用户显式指定 nodePath 属于自己接管，不强制。
+ * @param {{launcherVersion?:string, gateVersion?:string, nodeVersion?:string, nodeStatus?:string, nodePath?:string, selftest?:boolean, targetMajor?:number}} input
  * @returns {{needed:boolean, reason:string, current?:string, targetMajor?:number, gateVersion?:string}}
  */
 function decision(input) {
@@ -29,7 +30,6 @@ function decision(input) {
   const launcherVersion = cleanVersion(o.launcherVersion)
   if (!semver.valid(launcherVersion)) return { needed: false, reason: 'launcher-version-unknown' }
   if (semver.lt(launcherVersion, gateVersion)) return { needed: false, reason: 'below-gate' }
-  if (cleanVersion(o.doneVersion) === gateVersion) return { needed: false, reason: 'done' }
   if (o.nodePath) return { needed: false, reason: 'pinned-node-path' }
   const status = String(o.nodeStatus || '')
   if (status !== 'ok') return { needed: false, reason: status === 'missing' ? 'node-missing' : 'node-not-ok' }

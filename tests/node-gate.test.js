@@ -31,10 +31,10 @@ test('Node 26/27 不拦；24 与 25 都拦', () => {
   assert.equal(gate.decision(Object.assign({}, base, { nodeVersion: '25.4.0' })).needed, true)
 })
 
-test('已通过（doneVersion 等于闸门版本）不再拦', () => {
+test('记过往也不放行：Node 仍低于目标就继续拦（删掉用户级副本后不会静默退回旧版本）', () => {
   const r = gate.decision(Object.assign({}, base, { doneVersion: '1.4.20-alpha.2' }))
-  assert.equal(r.needed, false)
-  assert.equal(r.reason, 'done')
+  assert.equal(r.needed, true)
+  assert.equal(r.reason, 'node-below-target')
 })
 
 test('Node 缺失/不可用不拦：那条路径本来就装 26，不能拦两次', () => {

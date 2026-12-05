@@ -27,7 +27,7 @@ test('主进程接线：闸门模块、配置字段、启动拦截、状态推�
   assert.match(main, /function recordNodeGateDone\(reason\)/, '要有闸门通过记账')
   assert.match(main, /await settleNodeGateAfterInstall\(snap\)/, '安装完成后要复核闸门')
   // 用户级副本必须被固定下来：机器 PATH 上的旧 MSI 会遮蔽它，不固定下次就退回旧版本
-  assert.match(main, /if \(major !== null && major >= nodeGate\.TARGET_MAJOR\) \{[\s\S]{0,160}?Config\.nodePath = bin/, '装好的用户级 Node 要被固定')
+  assert.match(main, /if \(major !== null && major >= nodeGate\.TARGET_MAJOR\) \{[\s\S]{0,160}?Config\.nodeGatePath = bin/, '装好的用户级 Node 要单独固定（不能写 nodePath，否则等于让闸门失效）')
 })
 
 test('handleStart：闸门判定在环境就绪判定之前，命中就返回 false', () => {
@@ -56,7 +56,7 @@ test('nodeGateState 用真实探测结果驱动判定（切片执行）', () => 
   const on26 = factory({ node: { status: 'ok', version: '26.13.1' } }, { nodeGateDone: '', nodePath: '' }, nodeGate, false, appStub)
   assert.equal(on26.needed, false, 'Node 26 的机器不受影响')
   const done = factory({ node: { status: 'ok', version: '24.22.3' } }, { nodeGateDone: '1.4.20-alpha.2', nodePath: '' }, nodeGate, false, appStub)
-  assert.equal(done.needed, false, '已通过的机器不再拦')
+  assert.equal(done.needed, true, '记过通过记录不能放行：Node 仍是 24 就必须继续拦')
   const pinned = factory({ node: { status: 'ok', version: '24.22.3' } }, { nodeGateDone: '', nodePath: 'C:/node/node.exe' }, nodeGate, false, appStub)
   assert.equal(pinned.needed, false, '显式指定 nodePath 的不强制')
 })
@@ -81,6 +81,21 @@ test('构建产物同步：wwwroot 里也带闸门页', () => {
 test('闸门直接装用户级副本：不碰 MSI，也绝不留死路', () => {
   const envInstall = read('env-install.js')
   assert.match(envInstall, /const gateMode = !!\(job\.opts && job\.opts\.nodeGate\)/, '安装侧要认闸门标记')
-  assert.match(envInstall, /reason: 'gate-user-only'/, '闸门的计划必须是直接装用户级副本')
+  assert.match(envInstall, /reason: gateMode \? 'gate-user-only' : 'user-requested'/, '闸门/显式升级都直接装用户级副本')
   assert.match(envInstall, /installNodeUserLevel\(job, stageIdx, \{ force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true \}\)/, '兜底必须强制装目标大版本（否则会复用现有的 24）')
+})
+
+test('闸门 pin 与用户 nodePath 分开：pin 不参与放行判定', () => {
+  const main = read('main.js')
+  const envDetect = read('env-detect.js')
+  // 判定只认用户手写的 nodePath；我们自己 pin 的那份必须照常参与判定（Node 落后就要拦）
+  assert.match(main, /nodeStatus: \(n && n\.status\) \|\| '',\n\s+nodePath: Config\.nodePath,/, '判定只看用户的 nodePath')
+  assert.doesNotMatch(main, /nodeGatePath[\s\S]{0,40}nodeGate\.decision/, 'pin 不能塞进判定输入')
+  assert.match(envDetect, /source: 'gate-pin'/, '探测要把 pin 当作候选（机器 PATH 上的旧 MSI 会挡住用户级副本）')
+  assert.match(envDetect, /Config\.nodeGatePath && fs\.existsSync\(Config\.nodeGatePath\)/, 'pin 指向的文件不存在就不参与探测（自动退回其它候选）')
+})
+
+test('界面把闸门 pin 标成「由启动器安装」，与真实来源一致', () => {
+  const app = read('ui-src/app.js')
+  assert.match(app, /n\.source === 'gate-pin' \? '由启动器安装'/, 'gate-pin 要有可读来源标签')
 })

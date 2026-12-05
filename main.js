@@ -139,7 +139,7 @@ const OFFLINE_HTML = path.join(WWWROOT, 'offline.html')
 // ---------- 配置 ----------
 let consoleSurfaceHandle = null
 let updateWindowHandle = null
-const Config = { consoleZoom: 100, webZoom: 100, theme: 'light', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
+const Config = { consoleZoom: 100, webZoom: 100, theme: 'light', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
 // 默认接收端在配置对象之外赋值：Config 这一行会被测试按源码片段求值，不能引用外部常量。
 Config.usageStatsUrl = USAGE_STATS_URL
 let firstRun = false
@@ -196,7 +196,6 @@ function nodeGateState() {
     launcherVersion: app.getVersion(),
     nodeVersion: (n && n.version) || '',
     nodeStatus: (n && n.status) || '',
-    doneVersion: Config.nodeGateDone,
     nodePath: Config.nodePath,
   })
 }
@@ -215,15 +214,16 @@ async function settleNodeGateAfterInstall(snap) {
   const items = snap && snap.job && Array.isArray(snap.job.items) ? snap.job.items : []
   if (!items.includes('node')) return
   let gate = nodeGateState()
-  if (process.platform === 'win32' && !Config.nodePath) {
+  // pin 只记我们装的那份（与用户手写的 nodePath 分开）：指向的文件没了就重写，避免探测退回旧版本。
+  if (process.platform === 'win32') {
     const dir = envDetect.userNodeDir()
     const bin = dir ? path.join(dir, 'node.exe') : ''
-    if (bin && fs.existsSync(bin)) {
+    if (bin && fs.existsSync(bin) && Config.nodeGatePath !== bin) {
       let version = ''
       try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { /* 读不到就不固定 */ }
       const major = nodeGate.majorOf(version)
       if (major !== null && major >= nodeGate.TARGET_MAJOR) {
-        Config.nodePath = bin
+        Config.nodeGatePath = bin
         try { saveConfig() } catch { /* 写不进去就保持原样：闸门继续拦，不放行 */ }
         await refreshEnv(true)
         gate = nodeGateState()
@@ -382,7 +382,7 @@ async function startNodeUpgradeThenDshUpdate() {
   pendingDshUpdateAfterNode = true
   pendingDshUpdateResume = serviceWasUp
   try {
-    const opts = { nodeUpgrade: true, forceNodeInstall: true }
+    const opts = { nodeUpgrade: true, forceNodeInstall: true, nodeInstallMode: 'user' }
     const engineRange = (envReport && (envReport.targetEngineRange || envReport.engineRange)) || pre.engines
     if (engineRange) opts.engineRange = engineRange
     envInstall.startInstall(['node'], opts)
@@ -640,7 +640,9 @@ function applyConfigJson(cfg) {
   if (Number.isInteger(cfg.webWindowX) && Number.isInteger(cfg.webWindowY)) { Config.webWindowX = cfg.webWindowX; Config.webWindowY = cfg.webWindowY }
   if (typeof cfg.harnessRoot === 'string' && cfg.harnessRoot) Config.harnessRoot = cfg.harnessRoot
   if (typeof cfg.nodePath === 'string' && cfg.nodePath) Config.nodePath = cfg.nodePath
-  // Node.js 强制迁移闸门：记住这道闸门已通过，避免每次启动都重新拦一遍
+  // 闸门装的那份 Node（与用户手写的 nodePath 分开：pin 不能反过来让闸门失效）
+  if (typeof cfg.nodeGatePath === 'string') Config.nodeGatePath = cfg.nodeGatePath
+  // 仅作诊断记录：闸门是否拦，只看当前生效的 Node 大版本
   if (typeof cfg.nodeGateDone === 'string') Config.nodeGateDone = cfg.nodeGateDone
   if (typeof cfg.dshVersion === 'string' && cfg.dshVersion) Config.dshVersion = cfg.dshVersion
   if (typeof cfg.pnpmVersion === 'string' && cfg.pnpmVersion) Config.pnpmVersion = cfg.pnpmVersion

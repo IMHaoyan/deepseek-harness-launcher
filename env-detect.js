@@ -32,7 +32,7 @@ let HOME = path.join(os.homedir(), '.dsh') // 始终为真实用户 HOME（安�
 // npmGlobalRoot：安装侧（env-install.resolveGlobalRoot）记账的"实际使用的 npm 前缀"。
 // 它是探测与安装之间唯一的事实源——不记账就只能靠 %APPDATA%\npm 这类默认值猜，一旦猜错就是
 // "安装完成却报未检测到 DSH"（zip 版 Node 的 npm 内建前缀 = node.exe 所在目录，见 globalPrefixes）。
-let Config = { harnessRoot: '', nodePath: '', dshVersion: 'latest', pnpmVersion: DEFAULT_PNPM_VERSION, nodeMajor: DEFAULT_NODE_MAJOR, npmGlobalRoot: '' }
+let Config = { harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: DEFAULT_PNPM_VERSION, nodeMajor: DEFAULT_NODE_MAJOR, npmGlobalRoot: '' }
 let logFn = () => {}
 let FRESH_TEST = false // DSHL_FRESH_TEST=1：模拟全新机器（无视系统级 node/源码仓库/全局/npx 缓存，只认托管安装）
 
@@ -334,6 +334,8 @@ function detectVersionManager(deps = {}) {
 function nodeCandidates(extra = []) {
   const list = []
   if (!FRESH_TEST && Config.nodePath) list.push({ path: Config.nodePath, source: 'config' })
+  // 闸门装的那份（machine PATH 上的旧 MSI 会挡住它，所以显式登记一个候选）
+  if (!FRESH_TEST && Config.nodeGatePath && fs.existsSync(Config.nodeGatePath)) list.push({ path: Config.nodeGatePath, source: 'gate-pin' })
   if (!FRESH_TEST) list.push({ path: 'node', source: 'system' })
   for (const p of extra) if (p) list.push({ path: p, source: 'msi' }) // 官方 MSI 登记的位置（PATH 失效时的兜底）
   // 用户级 Node（dshl 一键安装落位；PATH 广播后系统候选也能命中，这里兜底 dshl 自身进程）

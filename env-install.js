@@ -1964,13 +1964,15 @@ async function runJob(job) {
         // 强制迁移闸门：没有"dshl 可升级的受管安装"时也必须能过关 —— 改用自己的用户级副本，
         // 不动用户现有的 Node（nvm/Scoop/便携 zip），也不改 PATH 顺序。
         const gateMode = !!(job.opts && job.opts.nodeGate)
+        // 显式要求用户级（强制闸门、界面上的升级入口）：不碰官方安装包
+        const preferUserLevel = gateMode || !!(job.opts && job.opts.nodeInstallMode === 'user')
         let plan
         if (upgradeRequested) {
-          if (gateMode) {
+          if (preferUserLevel) {
             // 闸门：直接装自己的用户级副本，完全不碰官方安装包 —— 免管理员授权、不受 MSI 策略影响、
             // 也不会因为等安装包而卡住；系统里那份 Node 与 PATH 顺序一律不动。
-            plan = { action: 'install-user', reason: 'gate-user-only', range: engineRange, targetMajor }
-            job.logLine(`闸门：直接安装用户级 Node.js（免管理员授权；满足 ${engineRange}；不改动现有安装与 PATH 顺序）`)
+            plan = { action: 'install-user', reason: gateMode ? 'gate-user-only' : 'user-requested', range: engineRange, targetMajor }
+            job.logLine(`${gateMode ? '闸门' : '按要求'}：直接安装用户级 Node.js（免管理员授权；满足 ${engineRange}；不改动现有安装与 PATH 顺序）`)
           } else {
             // 显式升级（用户在环境页点了「升级到 Node.js 24 LTS」）：事实一律现读（界面可能已过期），
             // 只升"由 dshl 安装方式管理"的那份 Node —— 与探测侧 decideNodeUpgrade 同一套判据。
@@ -2092,7 +2094,7 @@ async function runJob(job) {
           job.logLine(`Node.js 升级完成：v${plan.from} → v${afterVersion}（用户级 zip，满足 ${engineRange}）`)
         } else {
           // install-user：版本管理器在场（不与它争 PATH）或显式配置成用户级
-          const gateFallback = plan.reason === 'gate-user-only'
+          const gateFallback = plan.reason === 'gate-user-only' || plan.reason === 'user-requested'
           job.logLine(gateFallback
             ? '闸门：安装 dshl 自己的 Node.js（用户级 zip，免管理员授权）'
             : plan.reason.startsWith('version-manager-')
