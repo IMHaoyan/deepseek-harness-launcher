@@ -74,6 +74,13 @@ test('集成：能真的从 app.asar 里取出文件，且与仓库文件逐字�
     t.skip(`当前版本（${pkgVersion}）还没有完整构建产物，先跑一次打包`)
     return
   }
+  // dist 里可能还留着上一版发布会话的 yml（改了版本号但只跑过 dist:win）：
+  // 那是上一轮产物，不属于本轮的断言对象，直接跳过（发布脚本会在自己的 dist:win 之后单独断言）。
+  const ymlVersion = (/^version:\s*(\S+)/mu.exec(fs.readFileSync(yml, 'utf8')) || [])[1] || ''
+  if (ymlVersion !== pkgVersion) {
+    t.skip(`dist 里的 ${path.basename(yml)} 属于 ${ymlVersion || '未知版本'}（本赛季是 ${pkgVersion}），先重新打包再断言`)
+    return
+  }
   // 同一版本号迭代（改了源码、还没重新打包）时，拿旧 asar 做逐字节对比只会制造噪声——
   // 这与文件头注释一致：版本没 bump 的构建产物属于"上一轮产物"。发布流程不依赖这条单测做产物断言：
   // release.mjs 在 dist:win **之后**单独跑 tools/assert-package.cjs（那里没有"旧产物"可言）。
