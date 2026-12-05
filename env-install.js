@@ -329,6 +329,21 @@ function runExec(cmd, args, opts = {}) {
   })
 }
 
+// 自计时等待：execFile 自带的 timeout 在「孙进程还握着 stdout」时不会回调（沙盒实测 7 分钟都不返回），
+// 所以凡是会派生孙进程的调用（提权 PowerShell → msiexec）都必须自己计时。
+function awaitWithTimeout(promise, ms, onTimeout) {
+  let timer = null
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      try { if (typeof onTimeout === 'function') onTimeout() } catch { /* noop */ }
+      resolve({ timedOut: true })
+    }, ms)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+  })
+  const settled = Promise.resolve(promise).then(() => ({ timedOut: false }), (error) => ({ timedOut: false, error }))
+  return Promise.race([settled, timeout]).finally(() => { if (timer) clearTimeout(timer) })
+}
+
 function killChildTree(child) {
   try {
     if (!child || child.exitCode !== null) return
@@ -623,23 +638,16 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
   ].join('; ')
   const b64 = Buffer.from(outer, 'utf16le').toString('base64')
   const timeoutMs = opts.timeoutMs || 30 * 60 * 1000
-  let execError = null
   let abortChild = () => {}
-  let timedOut = false
-  const runPromise = runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], {
-    timeout: timeoutMs,
-    onAbort: (fn) => { abortChild = fn },
-  }).catch((err) => { execError = err })
-  // 不能只靠 execFile 自带 timeout：提权子进程会把 stdout 句柄交给孙进程（msiexec），
-  // 父进程被杀后回调照样挂着不返回（沙盒实测 7 分钟都不结束）。这里自己计时，到点就往下走。
-  await Promise.race([
-    runPromise,
-    new Promise((resolve) => {
-      const t = setTimeout(() => { timedOut = true; resolve() }, timeoutMs)
-      if (t && typeof t.unref === 'function') t.unref()
+  const outcome = await awaitWithTimeout(
+    runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], {
+      timeout: timeoutMs,
+      onAbort: (fn) => { abortChild = fn },
     }),
-  ])
-  if (timedOut) { try { abortChild() } catch { /* noop */ } }
+    timeoutMs,
+    () => { try { abortChild() } catch { /* noop */ } },
+  )
+  const timedOut = outcome.timedOut === true
   let text = ''
   try { text = fs.readFileSync(resultFile, 'utf8').trim() } catch { /* 无结果文件 */ }
   try { fs.unlinkSync(resultFile) } catch { /* noop */ }
@@ -2253,6 +2261,7 @@ module.exports = {
   npmGlobalRoot,
   rememberGlobalRoot,
   liveGlobalPrefix,
+  awaitWithTimeout,
   nodeReplacePlan,
   nodeDirGlobalPackages,
   checkLandingFindable,
