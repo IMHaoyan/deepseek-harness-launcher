@@ -551,3 +551,37 @@ test('plugin list is escaped, data driven and choice controls are wired into exi
   assert.match(html, /跳过不会影响 DSH 使用/)
   assert.doesNotMatch(html, /不修改系统设置/)
 })
+
+test('ready env + failed service start: wizard stops claiming readiness, names the reason and offers a way out', () => {
+  const cases = [
+    [{ phase: 'stopped', bootFailure: { kind: 'plugin-tree', reason: '插件树加载失败', target: 'dsh-better-sidebar' } },
+      /插件树加载失败（dsh-better-sidebar）/],
+    [{ phase: 'stopped', blocked: '端口 3080 被其他程序占用' }, /端口 3080 被其他程序占用/],
+    [{ phase: 'stopped', serviceError: 'listen EADDRINUSE' }, /listen EADDRINUSE/],
+  ]
+  for (const [lastState, expected] of cases) {
+    const h = harness({ ready: true, running: false, setup: { ...baseSetup, choice: 'skip' } })
+    h.context.window._lastState = lastState
+    h.route()
+    assert.equal(h.visible('wizardDone'), true)
+    assert.match(h.$('wizardStartNote').textContent, expected)
+    assert.equal(h.$('wizardStartSub').textContent, 'DeepSeek Harness 服务没有启动成功')
+    assert.equal(h.$('btnWizardStartMain').textContent, '查看原因 / 重试')
+    assert.equal(h.state().finished, false, '失败不是完成，不能先报成功')
+  }
+})
+
+test('starting is not a failure; once the service becomes ready the normal auto-open still works', () => {
+  const h = harness({ ready: true, running: false, setup: { ...baseSetup, choice: 'skip' } })
+  h.context.window._lastState = { phase: 'starting', bootFailure: { kind: 'old', reason: '上一次的失败' } }
+  h.route()
+  assert.doesNotMatch(h.$('wizardStartNote').textContent, /没有启动成功/)
+  assert.match(h.$('wizardStartNote').textContent, /正在等待服务就绪/)
+  assert.match(h.$('wizardStartSub').textContent, /正在确认 DeepSeek Harness 服务状态/)
+  h.context.window._running = true
+  h.context.window._lastState = { phase: 'ready' }
+  h.route()
+  assert.equal(h.state().finished, true)
+  assert.match(h.$('wizardStartNote').textContent, /已就绪，正在打开/)
+  assert.equal(h.$('wizardStartSub').textContent, 'DeepSeek Harness 服务已就绪')
+})

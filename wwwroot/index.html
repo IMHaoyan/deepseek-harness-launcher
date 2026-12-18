@@ -182,9 +182,9 @@
           <button class="zoom-reset" id="btnWebZoomReset" type="button" title="恢复系统默认缩放">恢复默认</button>
         </div>
       </div>
-      <div class="row">
-        <span class="label">主题</span>
-        <div class="chips" id="themeChips"></div>
+      <div class="row" title="标题栏（刷新/重启、控制台、最小化/最大化/关闭所在的那一行）的颜色：跟随 DSH 时随当前 DSH/控制台主题实时切换；亮色/暗色为手动固定。">
+        <span class="label">标题栏颜色</span>
+        <div class="chips" id="titlebarColorChips"></div>
       </div>
       <div class="row">
         <span class="label">消息提醒</span>
@@ -302,7 +302,7 @@
     <div id="wizardDone" class="hidden">
       <div class="wizard-done-icon" aria-hidden="true">·</div>
       <div class="wizard-title">运行环境已就绪</div>
-      <div class="wizard-sub">正在确认 DeepSeek Harness 服务状态…</div>
+      <div class="wizard-sub" id="wizardStartSub">正在确认 DeepSeek Harness 服务状态…</div>
       <div class="progress wizard-start-bar"><div class="progress-bar" id="wizardStartBar"></div></div>
       <div class="wizard-note" id="wizardStartNote">正在等待服务就绪，完成后自动打开 DeepSeek Harness。</div>
       <button class="btn sm wizard-skip" id="btnWizardStartMain">查看通用页 / 启动状态</button>
@@ -469,6 +469,9 @@
 
       <!-- 最新检查点常驻一行；更多记录与诊断工具默认收起，不和服务状态抢版面 -->
       <div id="recoverySlotsLatest" class="recovery-slots"></div>
+      <!-- 回退/诊断的回执必须常驻可见：折叠区默认收起，写在那里等于没提示 -->
+      <div class="recovery-hint" id="recoverySlotStatus"></div>
+      <div class="recovery-hint" id="recoveryDiagStatus"></div>
       <details class="diag-slots" id="diagSlotsDetails">
         <summary>
           <span class="diag-label" title="服务每次正常启动都会记录一份配置快照；服务反复启动失败时可回退到最近的正常配置。回退会先备份当前配置，不会丢东西。">更多检查点<span id="recoverySlotCount"></span></span>
@@ -481,8 +484,6 @@
             <button class="btn sm" id="btnOpenLogsDir">打开日志文件夹</button>
           </div>
           <div id="recoverySlots" class="recovery-slots"></div>
-          <div class="recovery-hint" id="recoverySlotStatus"></div>
-          <div class="recovery-hint" id="recoveryDiagStatus"></div>
         </div>
       </details>
     </section>

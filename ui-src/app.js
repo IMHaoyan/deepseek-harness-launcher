@@ -28,8 +28,9 @@ async function cmd(name, value) {
   }
 }
 
-const THEME_VALUES = [
-  { key: 'system', label: '跟随系统' },
+// 标题栏颜色：跟随 DSH（默认，与当前可见页面主题一致）/ 手动固定亮色 / 暗色
+const TITLEBAR_COLOR_VALUES = [
+  { key: 'dsh', label: '跟随 DSH' },
   { key: 'light', label: '亮色' },
   { key: 'dark', label: '暗色' },
 ];
@@ -62,6 +63,9 @@ function makeZoomWidget(id, min, max, cmdName, resetCmdName) {
   let editing = false;
   const clamp5 = (v) => Math.min(max, Math.max(min, Math.round(v / 5) * 5));
   const render = () => {
+    // <input type=range step=5> 会把 104 这类状态值吸附成 105：状态值不是 5 的倍数时临时 step=1，
+    // 让滑块位置与实际缩放/文本一致；用户一拖动/输入仍按 apply 里的 5% 档吸附。
+    slider.step = (Number.isInteger(value) && value % 5 !== 0) ? '1' : '5';
     slider.value = String(value);
     if (!editing) valueEl.value = value + '%';
   };
@@ -107,7 +111,9 @@ function makeZoomWidget(id, min, max, cmdName, resetCmdName) {
   return {
     setFromState(v) {
       if (editing) return;
-      value = clamp5(Number(v));
+      // 状态值原样显示：不再按 5% 档取整（默认 104% 曾被显示成 105%，与实际 zoom 对不上）
+      const n = Number(v);
+      if (Number.isFinite(n)) value = n;
       render();
     },
   };
@@ -192,6 +198,24 @@ function applyTheme(mode) {
   document.documentElement.dataset.theme = mode; // system|light|dark（CSS 处理 system+系统暗色）
 }
 
+// 控制台左侧导航宽度跟随 DSH 界面的侧栏宽度（state.consoleNavWidth，已换算成控制台页面 CSS px）。
+// 窄窗口（≤960px 媒体查询）仍收成 72px 图标栏：此时不写内联变量，交回 console.css 的媒体查询。
+let syncedConsoleNavWidth = 0;
+function syncConsoleNavWidthVar() {
+  const rootStyle = document.documentElement.style;
+  const narrow = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 960px)').matches;
+  if (!syncedConsoleNavWidth || narrow) rootStyle.removeProperty('--console-nav-w');
+  else rootStyle.setProperty('--console-nav-w', syncedConsoleNavWidth + 'px');
+}
+function applyConsoleNavWidthSync(widthPx) {
+  const w = Number(widthPx);
+  syncedConsoleNavWidth = Number.isFinite(w) && w > 0 ? w : 0;
+  syncConsoleNavWidthVar();
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', syncConsoleNavWidthVar);
+}
+
 const CONSOLE_PAGE_LABELS = { general: '通用', plugins: '插件管理', env: '运行环境', logs: '日志与反馈', wizard: '首次设置' };
 // env 是「通用 → 服务与更新」里的二级页：导航高亮仍落在通用上
 const CONSOLE_NAV_IDS = { general: 'navGeneral', plugins: 'navPlugins', env: 'navGeneral', logs: 'navLog' };
@@ -225,6 +249,7 @@ function updateConsoleChrome(state) {
 
 function showPage(name) {
   name = CONSOLE_PAGE_ALIASES[name] || name;
+  window._consolePage = name; // 供「重新可见时校准」判定当前看的是哪一页
   const activeNav = CONSOLE_NAV_IDS[name] || '';
   document.querySelectorAll('#consoleNav .console-nav-item').forEach((el) => {
     el.classList.toggle('active', el.id === activeNav);
@@ -245,10 +270,8 @@ function showPage(name) {
     if ((window._logSource || 'launcher') !== 'launcher') void loadLogSource(window._logSource);
   }
   if (name === 'plugins') {
-    // 打开插件页：先拉一次最新插件状态，避免设置/恢复页操作后卡片状态滞后
-    void cmd('pluginsGetState').then((s) => { if (s) renderPlugins(s, true); });
-    // 再查一次 npm 最新版（主进程有 10 分钟 TTL 缓存；断网只返回空版本，不弹错）
-    void cmd('pluginCheckUpdates').then((s) => { if (s) renderPlugins(s, true); });
+    // 打开插件页：重读磁盘状态 + 补查 npm 最新版（见 refreshPluginsView）
+    void refreshPluginsView(true);
   }
   if (name === 'env') {
     // 打开环境页：拉取安装任务快照 + 强制重新检测
@@ -269,6 +292,54 @@ function showPage(name) {
     routeWizard();
   }
 }
+
+// 插件页的「重新看一遍」：本地状态每次现读；npm 最新版走主进程 TTL 缓存（过期才补查）。
+// 进入页面、窗口重新获得焦点、控制台重新可见时共用 —— 只靠 state 推送会漏：用户在 DSH 里
+// 升级插件后切回来时，可能既没有新推送，上一次 npm 查询也还在 10 分钟缓存内。
+let pluginsViewRefreshPromise = null;
+let pluginsViewRefreshAgain = false;
+function refreshPluginsView(force) {
+  if (pluginsViewRefreshPromise) {
+    pluginsViewRefreshAgain = true;
+    return pluginsViewRefreshPromise;
+  }
+  pluginsViewRefreshPromise = (async () => {
+    do {
+      pluginsViewRefreshAgain = false;
+      const s = await cmd('pluginsGetState');
+      if (s) renderPlugins(s, !!force);
+      const fresh = await cmd('pluginCheckUpdates');
+      if (fresh) renderPlugins(fresh, !!force);
+    } while (pluginsViewRefreshAgain);
+  })().finally(() => { pluginsViewRefreshPromise = null; });
+  return pluginsViewRefreshPromise;
+}
+
+function revalidateVisibleConsole() {
+  if (window._consolePage !== 'plugins') return;
+  void refreshPluginsView(false);
+}
+
+if (typeof window.addEventListener === 'function') window.addEventListener('focus', revalidateVisibleConsole);
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) revalidateVisibleConsole(); });
+}
+window._consoleVisible = window._consoleVisible !== false;
+if (window.dshBridge && typeof window.dshBridge.onConsoleVisibility === 'function') {
+  window.dshBridge.onConsoleVisibility((json) => {
+    let p = null;
+    try { p = JSON.parse(json); } catch { /* noop */ }
+    window._consoleVisible = !!(p && p.visible);
+    if (window._consoleVisible) revalidateVisibleConsole();
+  });
+}
+
+// 停在插件页不动时也定期校准：本地状态现读、几乎零成本；npm 最新版仍受主进程 TTL 约束，不会刷接口。
+if (typeof setInterval === 'function') setInterval(() => {
+  if (!window._consoleVisible || window._consolePage !== 'plugins') return;
+  if (pluginsViewRefreshPromise) return;
+  void refreshPluginsView(false);
+}, 15000);
 
 function render(state) {
   updateConsoleChrome(state);
@@ -533,11 +604,23 @@ function render(state) {
   zoomWidgets.web.setFromState(state.webZoom ?? 100);
   portCtl.setFromState(state.port || 3080);
 
-  // 主题 chips（仅值变化时重建，避免打断点击）
-  if (window._lastTheme !== state.theme) {
-    window._lastTheme = state.theme;
-    buildChips('themeChips', THEME_VALUES, state.theme, (t) => cmd('setTheme', t.key));
-    applyTheme(state.theme);
+  // 控制台自身明暗跟随 DSH 解析结果（state.theme = light/dark，拿不到时为 system 跟随系统）
+  const resolvedTheme = state.theme || 'system';
+  if (window._lastTheme !== resolvedTheme) {
+    window._lastTheme = resolvedTheme;
+    applyTheme(resolvedTheme);
+  }
+  // 标题栏颜色 chips（仅值变化时重建，避免打断点击）
+  const titlebarColor = state.titlebarColor || 'dsh';
+  if (window._lastTitlebarColor !== titlebarColor) {
+    window._lastTitlebarColor = titlebarColor;
+    buildChips('titlebarColorChips', TITLEBAR_COLOR_VALUES, titlebarColor, (t) => cmd('setTitlebarColor', t.key));
+  }
+  // 控制台侧栏宽度跟随 DSH 界面侧栏（同一缩放下屏幕宽度一致）
+  const navWidth = Number(state.consoleNavWidth);
+  if (window._lastConsoleNavWidth !== navWidth) {
+    window._lastConsoleNavWidth = navWidth;
+    applyConsoleNavWidthSync(navWidth);
   }
 
   // 日志区：只在选中「启动器」时跟随状态推送；其它来源按需拉取（见 loadLogSource）
@@ -982,6 +1065,68 @@ function renderPluginSetup(setup, plugins) {
   }
 }
 
+function wizardStartFailureReason(state) {
+  if (!state || window._running) return '';
+  const phase = state.phase || (state.running ? 'ready' : 'stopped');
+  if (phase === 'starting' || phase === 'restarting' || phase === 'stopping' || state.settling) return '';
+  if (state.blocked) return String(state.blocked);
+  const bf = state.bootFailure;
+  if (bf && (bf.reason || bf.target)) {
+    return (bf.reason || '服务启动失败') + (bf.target ? '（' + bf.target + '）' : '');
+  }
+  if (state.autoRestartStopped) return state.serviceError || '服务连续启动失败，自动恢复已停止';
+  if (state.serviceError) return String(state.serviceError);
+  return '';
+}
+
+function showWizardStartFailure(reason) {
+  stopWizardTimer();
+  // 标记失败态：ensureWizardStart 排队的 rAF 与恢复等待态都要看它，失败时进度条不能再往 90% 走。
+  if (wizardStartState) wizardStartState.failed = true;
+  const sub = $('wizardStartSub');
+  if (sub) sub.textContent = 'DeepSeek Harness 服务没有启动成功';
+  const note = $('wizardStartNote');
+  if (note) {
+    note.textContent = reason + '。请点下方按钮查看失败原因并重试。';
+  }
+  const btn = $('btnWizardStartMain');
+  if (btn) btn.textContent = '查看原因 / 重试';
+  const bar = $('wizardStartBar');
+  if (bar) { bar.style.transition = 'none'; bar.style.width = '0%'; }
+}
+
+function wizardStartWaitingNote() {
+  return window._pluginSetup && window._pluginSetup.choice === 'skip'
+    ? '已跳过插件安装。正在等待服务就绪，完成后自动打开 DeepSeek Harness。'
+    : '插件批次已结束。正在等待服务就绪，完成后自动打开 DeepSeek Harness。';
+}
+
+function startWizardBarProgress() {
+  const bar = $('wizardStartBar');
+  if (!bar) return;
+  bar.style.transition = 'none';
+  bar.style.width = '0%';
+  requestAnimationFrame(() => {
+    if (!wizardStartState || wizardStartState.finished || wizardStartState.failed || pluginSetupBlocksFinish()) return;
+    bar.style.transition = 'width 10s linear';
+    bar.style.width = '90%';
+  });
+}
+
+// 失败后自动重启进入 starting：清掉失败态，恢复"等待服务就绪"的文案与进度条。
+function resumeWizardStartWaiting() {
+  if (!wizardStartState || !wizardStartState.failed) return;
+  wizardStartState.failed = false;
+  wizardStartState.t0 = Date.now();
+  const sub = $('wizardStartSub');
+  if (sub) sub.textContent = '正在确认 DeepSeek Harness 服务状态…';
+  const note = $('wizardStartNote');
+  if (note) note.textContent = wizardStartWaitingNote();
+  const btn = $('btnWizardStartMain');
+  if (btn) btn.textContent = '查看通用页 / 启动状态';
+  startWizardBarProgress();
+}
+
 function routeWizard() {
   const setup = window._pluginSetup;
   if (pluginSetupSelecting() || window._pluginSetupSubmitting || setup.running || setup.error) {
@@ -994,7 +1139,10 @@ function routeWizard() {
     if (pluginSetupBlocksFinish()) { stopWizardTimer(); showWizardScreen('plugins'); return; }
     showWizardScreen('done');
     ensureWizardStart();
-    if (window._running) finishWizardStart();
+    if (window._running) { finishWizardStart(); return; }
+    const failure = wizardStartFailureReason(window._lastState);
+    if (failure) showWizardStartFailure(failure);
+    else resumeWizardStartWaiting();
   } else if (window._envJob && window._envJob.status !== 'done') {
     renderWizardJob(window._envJob);
   } else showWizardScreen('welcome');
@@ -1052,32 +1200,29 @@ function showWizardScreen(name) {
 }
 
 let wizardTimer = null;
-let wizardStartState = null; // 启动进度屏状态 { t0, finished }
+let wizardStartState = null; // 启动进度屏状态 { t0, finished, failed }
 
 // 启动进度条：10 秒线性走到 90%（首次启动初始化），服务就绪后跳到 100% 并回主页
 function ensureWizardStart() {
   if (pluginSetupBlocksFinish() || wizardStartState) return;
-  wizardStartState = { t0: Date.now(), finished: false };
-  const bar = $('wizardStartBar');
-  const note = $('wizardStartNote');
-  bar.style.transition = 'none';
-  bar.style.width = '0%';
-  note.textContent = window._pluginSetup && window._pluginSetup.choice === 'skip'
-    ? '已跳过插件安装。正在等待服务就绪，完成后自动打开 DeepSeek Harness。'
-    : '插件批次已结束。正在等待服务就绪，完成后自动打开 DeepSeek Harness。';
-  requestAnimationFrame(() => {
-    if (wizardStartState.finished || pluginSetupBlocksFinish()) return;
-    bar.style.transition = 'width 10s linear';
-    bar.style.width = '90%';
-  });
+  wizardStartState = { t0: Date.now(), finished: false, failed: false };
+  $('wizardStartNote').textContent = wizardStartWaitingNote();
+  const sub = $('wizardStartSub');
+  if (sub) sub.textContent = '正在确认 DeepSeek Harness 服务状态…';
+  const startMainBtn = $('btnWizardStartMain');
+  if (startMainBtn) startMainBtn.textContent = '查看通用页 / 启动状态';
+  startWizardBarProgress();
 }
 
 function finishWizardStart() {
   if (pluginSetupBlocksFinish() || !window._running || !wizardStartState || wizardStartState.finished) return;
   wizardStartState.finished = true;
+  wizardStartState.failed = false;
   const bar = $('wizardStartBar');
   bar.style.transition = 'width 400ms ease-out';
   bar.style.width = '100%';
+  const sub = $('wizardStartSub');
+  if (sub) sub.textContent = 'DeepSeek Harness 服务已就绪';
   $('wizardStartNote').textContent = '已就绪，正在打开 DeepSeek Harness…';
   if (window._wizardDoneTimer) clearTimeout(window._wizardDoneTimer);
   window._wizardDoneTimer = setTimeout(() => {
@@ -1737,6 +1882,20 @@ function renderPluginRecovery(p) {
   }
 }
 
+/** 检查点展示口径：只把有效快照当「最新」，按捕获时间倒序；空槽不占「还有 N 条」，损坏槽只放折叠区。 */
+function checkpointGroups(slots) {
+  const list = Array.isArray(slots) ? slots.slice() : [];
+  list.sort((a, b) => {
+    const av = !!(a && a.valid);
+    const bv = !!(b && b.valid);
+    if (av !== bv) return av ? -1 : 1;
+    return (Date.parse(b && b.capturedAt) || 0) - (Date.parse(a && a.capturedAt) || 0);
+  });
+  const valid = list.filter((s) => s && s.valid);
+  const damaged = list.filter((s) => s && !s.valid && s.exists);
+  return { latest: valid.length ? valid[0] : null, rest: valid.slice(1).concat(damaged) };
+}
+
 function renderRecovery(state) {
   const r = (state && state.recovery) || {};
 
@@ -1767,10 +1926,10 @@ function renderRecovery(state) {
     detailEl.textContent = notes.length ? notes.join('；') : '没有未处理的异常。服务反复启动失败时，可用下面的检查点回退配置。';
   }
 
-  // 健康检查点：最新一条常驻可见，其余默认收起（主进程侧有 5s 缓存）
-  const slots = Array.isArray(r.checkpoints) ? r.checkpoints : [];
-  const latest = slots.length ? slots[0] : null;
-  const rest = slots.slice(1);
+  // 健康检查点：只把有效快照按捕获时间倒序；最新一条常驻可见，其余默认收起。
+  const groups = checkpointGroups(r.checkpoints);
+  const latest = groups.latest;
+  const rest = groups.rest;
   const slotCount = $('recoverySlotCount');
   if (slotCount) slotCount.textContent = rest.length ? `（还有 ${rest.length} 条）` : '';
   const fillSlots = (wrap, items, emptyText) => {
@@ -3174,7 +3333,8 @@ $('btnPluginsRefresh').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = '检查中…';
   try {
-    const fresh = await cmd('pluginCheckUpdates');
+    // 手动「刷新」必须真的重查 npm 最新版（不能命中还没过期的 10 分钟 TTL 缓存）。
+    const fresh = await cmd('pluginCheckUpdates', { force: true });
     if (fresh) renderPlugins(fresh, true);
     // 旧实现刷新完只把按钮文案换回去：npm 限流（HTTP 429）时「可更新」消失、一键更新变灰，
     // 用户完全不知道"是查失败了"还是"真没更新"。这里必须给一句可读结果。
@@ -3385,19 +3545,45 @@ function renderNodeGate(gate) {
   if (btn) btn.textContent = '升级到 Node.js ' + target + ' LTS';
 }
 
+let nodeGateRecheckSeq = 0;
+
 async function startNodeGateUpgrade() {
   const btn = $('btnNodeGateUpgrade');
   const hint = $('nodeGateHint');
   if (!btn || btn.disabled) return;
+  nodeGateRecheckSeq += 1
   btn.disabled = true;
   if (hint) hint.textContent = '正在启动升级…';
   const r = await cmd('envInstall', { items: ['node'], forceNodeInstall: true, nodeUpgrade: true, nodeGate: true });
-  if (r && r.ok === false) {
+  if (!r || r.ok !== true) {
     btn.disabled = false;
-    if (hint) hint.textContent = r.error || '升级没能启动，请重试';
+    if (hint) hint.textContent = (r && r.error) || '升级没能启动，请重试';
     return;
   }
   void pollNodeGateJob();
+}
+
+// 升级任务 done ≠ 闸门已通过：主进程要重新探测并固定 Node 后才可能放行。
+// 等待状态推送清闸；一段时间仍开着，就把重试权还给用户，不能永久停在 disabled。
+async function recheckNodeGateAfterDone() {
+  const seq = ++nodeGateRecheckSeq;
+  for (let i = 0; i < 15; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (seq !== nodeGateRecheckSeq || !window._nodeGateActive) return;
+    const st = await cmd('getState');
+    if (seq !== nodeGateRecheckSeq || !window._nodeGateActive) return;
+    if (st && st.nodeGate && st.nodeGate.needed === false) return;
+    if (i < 14) continue;
+    const btn = $('btnNodeGateUpgrade');
+    const hint = $('nodeGateHint');
+    if (btn) btn.disabled = false;
+    if (hint) {
+      const current = st && st.nodeGate && st.nodeGate.current;
+      hint.textContent = current
+        ? '升级任务已完成，但当前仍检测到 Node.js v' + current + '。请重试；若仍不行，可退出启动器后查看日志。'
+        : '升级任务已完成，但 Node.js 检测仍未通过。请重试；若仍不行，可退出启动器后查看日志。';
+    }
+  }
 }
 
 async function pollNodeGateJob() {
@@ -3414,7 +3600,11 @@ async function pollNodeGateJob() {
       box.textContent = [ '状态：' + (job.status === 'running' ? '进行中' : job.status === 'done' ? '已完成' : '已中止') ].concat(tail).join('\n');
     }
     if (job.status === 'running') { setTimeout(() => { void pollNodeGateJob(); }, 1200); return; }
-    if (job.status === 'done') { if (hint) hint.textContent = '升级完成，正在启动服务…'; return; }
+    if (job.status === 'done') {
+      if (hint) hint.textContent = '升级完成，正在重新检测 Node.js…';
+      void recheckNodeGateAfterDone();
+      return;
+    }
     if (btn) btn.disabled = false;
     if (hint) hint.textContent = job.error || '升级未完成：可以重试，也可以先退出启动器';
     return;

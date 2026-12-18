@@ -281,7 +281,11 @@ document.getElementById('btnReload').addEventListener('click', async () => {
     try {
       const r = JSON.parse(await window.browserBridge.send('repairBoot', { action: planAction }) || '{}')
       // 取消（用户在原生确认框里点了「取消」）不改任何东西，也不刷新本页 —— 保持原位即可。
-      if (!r.ok && !r.cancelled) {
+      if (r.cancelled) {
+        // 取消不是失败：页面不会刷新，必须把主按钮恢复可点，否则用户永久卡在这一屏。
+        btnEl.disabled = false
+        try { btnEl.focus() } catch (e) { /* noop */ }
+      } else if (!r.ok) {
         if (hintEl) {
           hintEl.textContent = '没能完成：' + (r.error || '未知原因')
           hintEl.classList.remove('hidden')

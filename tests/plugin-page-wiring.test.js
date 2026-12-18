@@ -239,14 +239,17 @@ test('版本查询失败：同包同原因只留一条日志，恢复后复发�
   const fnSrc = main.slice(start, end)
 
   const lines = []
+  let fetchCount = 0
   let mode = 'age' // age = 报「非精确版本」；net = 报网络错；ok = 成功
   const ctx = {
     npmVersionCache: new Map(),
     NPM_VERSION_TTL_MS: 10 * 60 * 1000,
     npmVersionErrors: new Map(),
+    npmVersionAttemptAt: new Map(),
     log: (m) => lines.push(m),
     market: {
       verifyNpmPackage: async (name) => {
+        fetchCount++
         if (mode === 'ok') return { name, version: '0.1.0-rc.9' }
         if (mode === 'age') throw new Error('npm 未提供精确的版本号')
         throw new Error('无法从 npm 官方源验证包（HTTP 429）')
@@ -258,13 +261,16 @@ test('版本查询失败：同包同原因只留一条日志，恢复后复发�
 
   assert.equal(await resolve('dsh-mcp-lens'), '')
   assert.equal(await resolve('dsh-mcp-lens'), '', '同样的失败：第二次不该再刷一条')
+  assert.equal(fetchCount, 1, 'TTL 内不再自动重试：15 秒轮询不能把 429 越打越僵')
   assert.equal(lines.length, 1, '同包同原因只留一条日志（实际 ' + lines.length + ' 条）')
   assert.match(lines[0], /dsh-mcp-lens：npm 未提供精确的版本号/)
 
+  ctx.npmVersionAttemptAt.clear() // 模拟 10 分钟退避窗口过去
   mode = 'net'
   assert.equal(await resolve('dsh-mcp-lens'), '')
   assert.equal(lines.length, 2, '原因变了要重新留证')
 
+  ctx.npmVersionAttemptAt.clear()
   mode = 'ok'
   assert.equal(await resolve('dsh-mcp-lens'), '0.1.0-rc.9', '缓存未命中时会重新查；查成功应返回版本号')
   assert.equal(lines.length, 2, '成功不写日志')

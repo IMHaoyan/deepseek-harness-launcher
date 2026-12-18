@@ -6,6 +6,7 @@ const send = (name, payload) => window.browserBridge.send(name, payload);
 
 let state = { tabs: [], activeId: null, rightId: null, splitOn: false, splitRatio: 0.5, maximized: false, tabsEnabled: false, consoleOpen: false, update: null, pluginRecovery: null };
 let restartErrTimer = null; // 重启失败的红字提示窗口：期间 render 不覆盖按钮文案
+let actionsExpanded = false; // 侧栏收起时，刷新/重启组是否已点开
 
 // DSH 侧就绪说明（徽标悬停提示用）。口径与控制台「立即更新」按钮的 tooltip 完全一致，
 // 避免同一个就绪状态在两处说成两样；拿不到形态（老推送/探测失败）时不编造解释，返回空串。
@@ -88,6 +89,14 @@ function render() {
   $('btnReload').classList.toggle('hidden', consoleOpen);
   $('btnReload').classList.toggle('warn', !!(active && active.blank));
   $('btnRestart').classList.toggle('hidden', consoleOpen);
+  // 侧栏收起：两个按钮收成一个「⋯」；点它才在收起侧栏的右侧展开刷新/重启（见 setActionsExpanded）。
+  const sidebarCollapsed = document.documentElement.classList.contains('dshl-sidebar-collapsed');
+  const btnActions = $('btnActionsToggle');
+  if (btnActions) {
+    btnActions.classList.toggle('hidden', consoleOpen || !sidebarCollapsed);
+    btnActions.setAttribute('aria-expanded', actionsExpanded ? 'true' : 'false');
+  }
+  if ((!sidebarCollapsed || consoleOpen) && actionsExpanded) setActionsExpanded(false);
 
   // 重启 DSH 按钮：与控制台同源（未运行=启动 / 运行中=重启）。启停/交接/重启期间禁用并显示进度文案，
   // 避免连点出第二条流程；失败态由 flashRestartError 短时接管（此间不覆盖）。
@@ -200,6 +209,7 @@ function flashRestartError(reason) {
 
 // ---------- 快捷键（焦点在壳上时；焦点在页面内时由主进程 before-input-event 处理） ----------
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && actionsExpanded) { e.preventDefault(); setActionsExpanded(false); return; }
   if (e.key === 'Escape' && state.consoleOpen) { e.preventDefault(); send('consoleToggle'); return; }
   if (state.tabsEnabled === false) return; // 功能恒关：标签/分屏快捷键一并禁用
   const key = (e.key || '').toLowerCase();
@@ -211,9 +221,28 @@ window.addEventListener('keydown', (e) => {
 // ---------- 按钮 ----------
 $('btnNew').addEventListener('click', () => send('tabNew'));
 $('btnSplit').addEventListener('click', () => send('splitToggle'));
-$('btnReload').addEventListener('click', () => send('fixPane', { id: state.activeId }));
+// ---------- 侧栏收起时的折叠动作组 ----------
+function setActionsExpanded(open) {
+  const collapsed = document.documentElement.classList.contains('dshl-sidebar-collapsed');
+  actionsExpanded = !!open && collapsed;
+  document.documentElement.classList.toggle('dshl-actions-open', actionsExpanded);
+  const toggle = $('btnActionsToggle');
+  if (toggle) toggle.setAttribute('aria-expanded', actionsExpanded ? 'true' : 'false');
+}
+$('btnActionsToggle').addEventListener('click', (e) => {
+  e.stopPropagation();
+  setActionsExpanded(!actionsExpanded);
+});
+// 点别处 / 用离开这两个按钮就收起（pointerdown 不拦按钮本身，否则按钮会在 click 前被 display:none 掉）
+document.addEventListener('pointerdown', (e) => {
+  if (!actionsExpanded) return;
+  if (e.target && typeof e.target.closest === 'function' && e.target.closest('#btnActionsToggle, #btnReload, #btnRestart')) return;
+  setActionsExpanded(false);
+}, true);
+$('btnReload').addEventListener('click', () => { setActionsExpanded(false); send('fixPane', { id: state.activeId }); });
 // 重启 DSH：与控制台同一入口（停 → 起 → 刷新窗口）；失败就地提示，绝不静默
 $('btnRestart').addEventListener('click', async () => {
+  setActionsExpanded(false);
   const btn = $('btnRestart');
   if (btn.disabled) return;
   btn.disabled = true; // 状态推送到达前先自锁，避免连点
@@ -228,5 +257,106 @@ $('btnMin').addEventListener('click', () => send('winMin'));
 $('btnMax').addEventListener('click', () => send('winMax'));
 $('btnClose').addEventListener('click', () => send('winClose'));
 
+// ---------- 标题栏跟随当前页面缩放 ----------
+// 壳的 CSS px 是桌面 DIP、不跟页面缩放：DSH 页面按 webZoom（zoomFactor）、控制台按 consoleZoom（CSS zoom）放大后，
+// 标题栏若不按同一比例放大，按钮就会比下面官方 UI 小一圈。--dshl-ui-scale 在 CSS 里撑开标题栏高度与各控件尺寸。
+function applyTitlebarScale(s) {
+  try {
+    const pct = s && s.consoleOpen
+      ? (Number(s.cssZoom ?? s.zoom) || 100)
+      : (Number(s && s.webZoom) || 100);
+    const scale = Math.min(Math.max(pct / 100, 0.5), 3);
+    document.documentElement.style.setProperty('--dshl-ui-scale', String(scale));
+    // 标题栏高度与 main.js webTitlebarHeight() 用同一取整（Math.round(40×zoom/100)），
+    // 否则 104% 时 CSS 是 41.6px、视图顶部是 42px，会露出 0.4px 缝。
+    document.documentElement.style.setProperty('--dshl-bar-h', Math.round(40 * scale) + 'px');
+  } catch { /* noop */ }
+}
+
+// ---------- 标题栏颜色：跟随 DSH（默认）/ 亮色 / 暗色 ----------
+// follow(默认) 时标题栏用主题 token 跟随当前可见页面；强制亮/暗时 CSS 用 html[data-dshl-titlebar-color]
+// 覆盖颜色变量（几何如侧栏切分仍用实测值），与 DSH 页面本身的主题互不影响。
+function applyTitlebarColor(s) {
+  try {
+    const v = s && (s.titlebarColor === 'light' || s.titlebarColor === 'dark') ? s.titlebarColor : 'dsh';
+    document.documentElement.setAttribute('data-dshl-titlebar-color', v);
+  } catch { /* noop */ }
+}
+
+if (window.browserBridge && typeof window.browserBridge.onPageFocused === 'function') {
+  window.browserBridge.onPageFocused(() => { if (actionsExpanded) setActionsExpanded(false); });
+}
+
 // ---------- 初始化 ----------
-window.browserBridge.onState((s) => { state = s; document.body.classList.add('ready'); render(); });
+window.browserBridge.onState((s) => {
+  state = s;
+  applyTitlebarScale(s);
+  applyTitlebarColor(s);
+  document.body.classList.add('ready');
+  render();
+});
+
+// ---------- 标题栏跟随官方主题 ----------
+// 主进程把 DSH 页面里采到的官方 CSS 变量值转过来（只读投影）。只覆盖 browser.css 的默认色；
+// 没采到（老 DSH / 页面还没加载）就保持现在的静态配色。
+const DSH_THEME_VAR_MAP = {
+  '--bg': '--dsw-specific-sidebar-fill',
+  '--text-primary': '--dsw-alias-label-primary',
+  '--text-secondary': '--dsw-alias-label-secondary',
+  '--border-soft': '--dsw-alias-border-l1',
+  '--ghost-hover': '--dsw-alias-interactive-bg-hover',
+  '--ghost-active': '--dsw-alias-interactive-bg-hover',
+  '--card': '--dsw-alias-bg-layer-1',
+  '--danger': '--dsw-alias-state-error-primary',
+  '--bg-main': '--dsw-alias-bg-base',
+  '--sidebar-divider': '--dsw-alias-border-l3',
+  '--dshl-mask-color': '--dsw-alias-bg-mask-1',
+  '--dshl-mask-blur': '--dsw-mask-blur',
+  '--dshl-radius-sm': '--dsw-radius-sm',
+  '--dshl-radius-md': '--dsw-radius-md',
+};
+function applyDshThemeTokens(json) {
+  try {
+    const payload = JSON.parse(json);
+    if (!payload || typeof payload !== 'object') return;
+    const tokens = payload.tokens && typeof payload.tokens === 'object' ? payload.tokens : payload;
+    const rootStyle = document.documentElement.style;
+    for (const [shellVar, tokenName] of Object.entries(DSH_THEME_VAR_MAP)) {
+      const value = tokens[tokenName];
+      if (typeof value === 'string' && value) rootStyle.setProperty(shellVar, value);
+      else rootStyle.removeProperty(shellVar);
+    }
+    // 侧栏边界（官方 centerCol 的 left）：顶栏从这里切开，左=侧栏底色、右=主区底色，并补上侧栏分割线。
+    const width = Number(payload.sidebarWidth);
+    if (Number.isFinite(width) && width > 0) {
+      rootStyle.setProperty('--dshl-sidebar-width', width + 'px');
+      document.documentElement.classList.add('dshl-sidebar-measured');
+    } else {
+      rootStyle.removeProperty('--dshl-sidebar-width');
+      document.documentElement.classList.remove('dshl-sidebar-measured');
+    }
+    // 官方 sidebarCol 的 border-right 宽度（页面 CSS px，主进程已乘 webZoom）：
+    // 我们的线从 （边界 − 宽度）画到边界，才能和下面的官方线是同一条；否则会右偏。
+    const border = Number(payload.sidebarBorderWidth);
+    if (Number.isFinite(border) && border > 0) rootStyle.setProperty('--dshl-sidebar-border-width', border + 'px');
+    else rootStyle.removeProperty('--dshl-sidebar-border-width');
+    // 标题栏尺寸倍数不在这里算：由 state 推送里的当前可见页面缩放统一驱动（见 applyTitlebarScale）。
+    // 官方打开设置/Modal 时会用 --dsw-alias-bg-mask-1 蒙层压暗页面；我们的顶栏在页面外，跟着同样压暗。
+    document.documentElement.classList.toggle('dshl-modal-open', payload.modalOpen === true);
+    // 加载/重启阶段官方 AppFrame 还没挂（layoutReady=false）：撤掉旧的侧栏切分和分割线，
+    // 整条顶栏铺页面当前底色（body 的 backgroundColor 是官方 boot theme 设的），才和下面加载画面一致。
+    document.documentElement.classList.toggle('dshl-page-loading', payload.layoutReady === false);
+    const pbg = typeof payload.pageBackground === 'string' ? payload.pageBackground : '';
+    if (pbg) rootStyle.setProperty('--dshl-page-bg', pbg);
+    else rootStyle.removeProperty('--dshl-page-bg');
+    // 侧栏是否收起（官方 AppFrame 的 data-sidebar-collapsed）：收起时把刷新/重启收成一个「⋯」，
+    // 点它才在收起的侧栏右侧展开两个按钮；状态一变就收起展开态并重渲染。
+    const collapsed = payload.sidebarCollapsed === true;
+    const wasCollapsed = document.documentElement.classList.contains('dshl-sidebar-collapsed');
+    document.documentElement.classList.toggle('dshl-sidebar-collapsed', collapsed);
+    if (collapsed !== wasCollapsed) { setActionsExpanded(false); render(); }
+  } catch { /* 非法负载忽略，保留默认色 */ }
+}
+if (window.browserBridge && typeof window.browserBridge.onThemeTokens === 'function') {
+  window.browserBridge.onThemeTokens(applyDshThemeTokens);
+}

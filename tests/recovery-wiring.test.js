@@ -614,3 +614,51 @@ test('改 profile 前落一个检查点：强制安装弄坏了 DSH 也有得退
   assert.ok(lock.indexOf('capturePreWriteSnapshot(') < lock.indexOf('profileOp = token'),
     '落点必须在真正占用写锁之后、动 profile 之前')
 })
+
+// ---------- ⑰ UX 修复回归：取消不是失败、最新检查点按时间排、回执不藏在折叠区 ----------
+test('恢复说明页的确认框点「取消」后主按钮恢复可点', () => {
+  const at = loading.indexOf("document.getElementById('btnReload').addEventListener")
+  const handler = loading.slice(at, loading.indexOf('btnAlt.addEventListener'))
+  assert.match(handler, /if \(r\.cancelled\) \{[\s\S]{0,200}?btnEl\.disabled = false/,
+    '取消分支必须恢复 btnEl.disabled = false，否则取消后永久卡在灰按钮')
+  assert.ok(!/if \(!r\.ok && !r\.cancelled\)/.test(handler), '不能再让取消跳过恢复')
+})
+
+test('检查点展示按 capturedAt 取最新有效快照，空槽不占「还有 N 条」', () => {
+  const start = app.indexOf('function checkpointGroups(')
+  assert.ok(start >= 0, 'app.js 要有 checkpointGroups')
+  const end = app.indexOf('\n}\n', start) + 3
+  const groups = new Function(app.slice(start, end) + '\nreturn checkpointGroups')()
+  const res = groups([
+    { slotId: 'slot-1', valid: true, exists: true, capturedAt: '2026-10-01T00:00:00.000Z' },
+    { slotId: 'slot-2', valid: true, exists: true, capturedAt: '2026-12-01T00:00:00.000Z' },
+    { slotId: 'slot-3', valid: true, exists: true, capturedAt: '2026-11-01T00:00:00.000Z' },
+  ])
+  assert.equal(res.latest.slotId, 'slot-2', '最新必须按捕获时间选，不能按固定槽位顺序')
+  assert.deepEqual(res.rest.map((s) => s.slotId), ['slot-3', 'slot-1'])
+  const mixed = groups([
+    { slotId: 'slot-1', valid: false, exists: false, capturedAt: '' },
+    { slotId: 'slot-2', valid: true, exists: true, capturedAt: '2026-12-01T00:00:00.000Z' },
+    { slotId: 'slot-3', valid: false, exists: true, capturedAt: '' },
+  ])
+  assert.equal(mixed.latest.slotId, 'slot-2')
+  assert.deepEqual(mixed.rest.map((s) => s.slotId), ['slot-3'], '空槽不占位，损坏槽仍可查看')
+  assert.equal(groups([{ slotId: 'slot-1', valid: false, exists: false }]).latest, null)
+})
+
+test('主进程的检查点列表按有效优先、捕获时间倒序（恢复计划也取最新）', () => {
+  const rec = body('recoveryCheckpoints')
+  assert.match(rec, /list\.sort\(\(a, b\) => \{[\s\S]{0,180}?Date\.parse\(b\.capturedAt\)[\s\S]{0,80}?Date\.parse\(a\.capturedAt\)/,
+    'recoveryCheckpoints 必须排序：find(valid) 的恢复计划与界面依赖同一顺序')
+})
+
+test('回退/诊断回执在折叠区外：默认收起的 details 不会吞掉唯一反馈', () => {
+  const html = read('ui-src/index.html')
+  const details = html.indexOf('id="diagSlotsDetails"')
+  assert.ok(details > 0, '找不到折叠区')
+  for (const id of ['recoverySlotStatus', 'recoveryDiagStatus']) {
+    const at = html.indexOf(`id="${id}"`)
+    assert.ok(at >= 0, `缺少 #${id}`)
+    assert.ok(at < details, `#${id} 必须在默认收起的 details 之前`)
+  }
+})

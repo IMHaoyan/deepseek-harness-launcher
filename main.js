@@ -4,7 +4,7 @@
 //                          DshServer.cs（服务生命周期） TcpPid.cs（端口→PID） Bridge.cs（命令桥）
 'use strict'
 
-const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, shell, ipcMain, nativeImage, nativeTheme, clipboard, screen, dialog, session } = require('electron')
+const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, shell, ipcMain, nativeImage, clipboard, screen, dialog, session } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const os = require('os')
@@ -139,7 +139,7 @@ const OFFLINE_HTML = path.join(WWWROOT, 'offline.html')
 // ---------- 配置 ----------
 let consoleSurfaceHandle = null
 let updateWindowHandle = null
-const Config = { consoleZoom: 100, webZoom: 100, theme: 'light', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
+const Config = { consoleZoom: 100, webZoom: 100, titlebarColor: 'dsh', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
 // 默认接收端在配置对象之外赋值：Config 这一行会被测试按源码片段求值，不能引用外部常量。
 Config.usageStatsUrl = USAGE_STATS_URL
 let firstRun = false
@@ -602,7 +602,9 @@ function logThrottled(key, message, everyMs = 60000) {
 // 迁移按"当前值 < 目标且迁移标记不是当前目标"判定，每个目标只迁移一次。
 let configMigrationPending = false
 function applyConfigJson(cfg) {
-  if (cfg.theme === 'light' || cfg.theme === 'dark' || cfg.theme === 'system') Config.theme = cfg.theme
+  // 标题栏颜色：dsh（跟随 DSH，默认）/ light / dark。旧字段 theme 不再读取——它当年是控制台主题，语义已变，
+  // 继续沿用会让老配置（旧默认 light）把用户卡在"亮色"上而不是新的默认"跟随 DSH"。
+  if (cfg.titlebarColor === 'dsh' || cfg.titlebarColor === 'light' || cfg.titlebarColor === 'dark') Config.titlebarColor = cfg.titlebarColor
   if (typeof cfg.notify === 'boolean') Config.notify = cfg.notify
   if (typeof cfg.autoRestart === 'boolean') Config.autoRestart = cfg.autoRestart
   // 控制台 CSS 缩放：用户显式设置才覆盖；未设置时与对话界面共用系统推导默认值。
@@ -3438,6 +3440,12 @@ function recoveryCheckpoints() {
       reason: s.meta ? String(s.meta.reason || '') : '',
       dir: path.join(HEALTH_SNAPSHOT_DIR, s.slotId),
     }))
+    // 「最新检查点」必须按捕获时间判断：槽位轮转后 slot-1 可能是最旧的一份。
+    // 恢复计划里的 `.find((s) => s.valid)` 也依赖这个顺序，所以排序放在源头。
+    list.sort((a, b) => {
+      if (a.valid !== b.valid) return a.valid ? -1 : 1
+      return (Date.parse(b.capturedAt) || 0) - (Date.parse(a.capturedAt) || 0)
+    })
   } catch (err) {
     log('health: listSlots failed: ' + (err && err.message ? err.message : String(err)))
     list = []
@@ -4281,6 +4289,9 @@ const npmVersionCache = new Map() // npm 包名 -> { version, peerDependencies, 
 // 版本查询失败的去重账本：包名 -> 上一次记过的原因（同原因不重复刷日志；查成功即清除）
 const npmVersionErrors = new Map()
 const NPM_VERSION_TTL_MS = 10 * 60 * 1000
+// 失败也记「刚试过」的时间：每次可见/15 秒轮询都会补查，若不记就会被 429 时一次次重试，越限越僵。
+// 自动重试节拍与成功缓存同一个 TTL（10 分钟）；手点「刷新」会连同这份记账一起清掉。
+const npmVersionAttemptAt = new Map()
 
 // 「一键安装所有预装插件」进度：主进程持状态、前台只读，窗口重开也能接上进度显示。
 let pluginInstallAllRunning = false
@@ -4327,7 +4338,12 @@ function pluginInventoryCards() {
   //   而 profile 的 mtime 在服务跑起来之后不会再变。只看 mtime 的话，第一次算出来的卡片会被
   //   一直复用，"未生效"永远显示不出来（实测：withActivation=0 且再也不重算）。
   const issues = (server.activationIssues || []).length
-  const key = stamp(DSH_PROFILE_PACKAGE) + '|' + stamp(DSH_PROFILE_PATCH) + '|act' + issues
+  // 同依赖范围的原位升级只改 node_modules/.../package.json（manifest 的 mtime 可能不动）——
+  // 把「装出来的版本」文件也纳入指纹，否则清单外卡片会一直停在旧版本号。
+  const installedStamp = profileTargetNamesCached()
+    .map((n) => stamp(path.join(DSH_PROFILE_DIR, 'node_modules', ...String(n).split('/'), 'package.json')))
+    .join(',')
+  const key = stamp(DSH_PROFILE_PACKAGE) + '|' + stamp(DSH_PROFILE_PATCH) + '|v' + installedStamp + '|act' + issues
   if (inventoryCardsCache.key === key) return inventoryCardsCache.cards
   let targets = []
   try {
@@ -5257,12 +5273,17 @@ async function approveAndRetryPluginEnvFailures() {
 async function resolveNpmVersion(name) {
   const hit = npmVersionCache.get(name)
   if (hit && Date.now() - hit.at < NPM_VERSION_TTL_MS) return hit.version
+  // 上一轮查询已经失败过：同一个 TTL 内不再自动重试（手点刷新会清掉这个记账）。
+  const triedAt = npmVersionAttemptAt.get(name) || 0
+  if (Date.now() - triedAt < NPM_VERSION_TTL_MS) return hit ? hit.version : ''
+  npmVersionAttemptAt.set(name, Date.now())
   try {
     const v = await market.verifyNpmPackage(name)
     // peerDependencies 与 version 一起缓存：卡片上的门禁预判必须判"即将装的那一版"，
     // 另起一次 npm 查询会留出"查的和装的不一致"的窗口。
     npmVersionCache.set(name, { version: v.version, peerDependencies: v.peerDependencies || {}, at: Date.now() })
     npmVersionErrors.delete(name) // 恢复了：下次再失败要重新留证
+    npmVersionAttemptAt.delete(name)
     return v.version
   } catch (e) {
     const detail = (e && e.message) || String(e)
@@ -5275,11 +5296,34 @@ async function resolveNpmVersion(name) {
   }
 }
 
+let pluginUpdateCheckPromise = null
 /** 控制台「插件」页刷新时调用：补齐 npm 插件的「可更新」判定。 */
-async function checkManagedPluginUpdates() {
-  await Promise.all(MANAGED_NPM_PLUGINS.map((d) => resolveNpmVersion(d.npm)))
-  broadcastState()
-  return buildPluginCatalog(market.getState(), Config.pluginNotes)
+async function checkManagedPluginUpdates(options) {
+  const force = !!(options && options.force)
+  // 单飞：可见性事件、15 秒轮询、进页面可能挤在一起 —— 同一时刻只跑一轮 npm 查询。
+  if (pluginUpdateCheckPromise) {
+    if (!force) return pluginUpdateCheckPromise
+    // 强制刷新要等前一轮落定再重来；期间如果又有人开了新一轮，继续等它。
+    while (pluginUpdateCheckPromise) {
+      try { await pluginUpdateCheckPromise } catch { /* noop */ }
+    }
+  }
+  const run = (async () => {
+    // 用户点「刷新」要的是现在的答案 —— 10 分钟 TTL 缓存此刻可能还没过期，失败记账也一起清掉重来。
+    // 先留一份旧缓存：整轮查询若失败（429/断网），把没拿到新值的包回退到旧值，别把已知版本/门禁信息抹成空白。
+    const prevVersions = force ? new Map(npmVersionCache) : null
+    if (force) { npmVersionCache.clear(); npmVersionAttemptAt.clear() }
+    await Promise.all(MANAGED_NPM_PLUGINS.map((d) => resolveNpmVersion(d.npm)))
+    if (prevVersions) {
+      for (const [name, hit] of prevVersions) {
+        if (!npmVersionCache.has(name)) npmVersionCache.set(name, hit)
+      }
+    }
+    broadcastState()
+    return buildPluginCatalog(market.getState(), Config.pluginNotes)
+  })()
+  pluginUpdateCheckPromise = run
+  try { return await run } finally { if (pluginUpdateCheckPromise === run) pluginUpdateCheckPromise = null }
 }
 
 /** 插件卡片上的本地备注：只存 DSHL 配置（~/.dsh/dshl/config.json），不写进 DSH profile。 */
@@ -6831,6 +6875,17 @@ function consoleIsOpen() {
   return !!(consoleSurfaceHandle && consoleSurfaceHandle.isOpen())
 }
 
+// 「用户又看到控制台了」：通知渲染层按当前页重新校准数据（插件页要重读磁盘状态 + 补查 npm 最新版）。
+// 只靠 state 推送不够 —— alt-tab 回到窗口不走 showConsole，fs.watch 也可能漏事件。
+let consoleVisibleNotifiedAt = 0
+function notifyConsoleVisible() {
+  if (!consoleIsOpen() || !consoleSurfaceHandle) return
+  const now = Date.now()
+  if (now - consoleVisibleNotifiedAt < 250) return
+  consoleVisibleNotifiedAt = now
+  try { consoleSurfaceHandle.send('console:visibility', JSON.stringify({ visible: true, at: now })) } catch { /* noop */ }
+}
+
 // 打开控制台；窗口尚未创建时由 openWebUi 一次性完成“窗口 + 控制台”创建，避免递归。
 function showConsole(page) {
   stopFlash()
@@ -6843,12 +6898,20 @@ function showConsole(page) {
   if (consoleSurfaceHandle) consoleSurfaceHandle.show(page || '')
   pushUpdateState()
   webLayout()
+  pushConsoleThemeToShell() // 切到控制台：顶栏改用控制台自己的主题色/导航宽度
   broadcastState()
+  if (!page) notifyConsoleVisible()
 }
 
 function hideConsole() {
   if (consoleSurfaceHandle) consoleSurfaceHandle.hide()
+  if (consoleSurfaceHandle) {
+    try { consoleSurfaceHandle.send('console:visibility', JSON.stringify({ visible: false })) } catch { /* noop */ }
+  }
+  // 控制台隐藏后重置节流时间：250ms 内立刻重新打开时，visible=true 必须能发出去（否则渲染层停在不可见，15s 轮询不走）
+  consoleVisibleNotifiedAt = 0
   webLayout()
+  pushDshThemeTokensToShell() // 切回 DSH：顶栏恢复用 DSH 页面最近一次采到的主题
   const active = webTabs.find((t) => t.id === webActiveId)
   const wc = active && active.view && active.view.webContents
   if (wc && !wc.isDestroyed()) { try { wc.focus() } catch { /* noop */ } }
@@ -6952,8 +7015,9 @@ function pushUpdateState() {
 }
 
 // ---------- DeepSeek Harness 窗口（Edge 式原生分屏：WebContentsView 由主进程挂载定位，无 DOM 搬移、零闪烁） ----------
-// 标签栏高度：38px × 130% ≈ 49px，再 × 85% ≈ 41.65 → 取整 42px（与 ui-src/browser.css 的 #tabbar / #divider 保持一致）
-const WEB_TAB_H = 42
+// 标题栏基准高度：对齐官方 Windows titlebar 的 40px（--dsh-windows-titlebar-height，100% 时）；
+// 实际高度按当前可见页面的缩放（webZoom / consoleZoom）等比放大，见 webTitlebarHeight()，与 browser.css 的 --dshl-bar-h 一致。
+const WEB_TAB_H = 40
 const WEB_DIVIDER_W = 5
 
 let webWin = null
@@ -7375,6 +7439,12 @@ function webPushState() {
     maximized: webWin.isMaximized(),
     tabsEnabled: Config.tabsEnabled, // 恒为 false（设置页开关已移除）：壳渲染精简标题栏
     consoleOpen: consoleIsOpen(),
+    // 标题栏跟随当前可见页面的缩放：DSH 用 webZoom（zoomFactor），控制台用 consoleZoom（CSS zoom）
+    zoom: Config.consoleZoom,
+    cssZoom: Config.consoleZoom,
+    webZoom: Config.webZoom,
+    // 标题栏颜色：dsh=跟随当前可见页面的主题 token / light / dark=强制用 DSHL 自带亮暗配色
+    titlebarColor: Config.titlebarColor || 'dsh',
     launcherVersion: app.getVersion(),
     service: servicePhase(),
     // DSH 独立窗口的「处理插件冲突」按钮：与控制台主页面同一个状态源
@@ -7489,6 +7559,14 @@ function updateBadgeTier(launcher, dsh) {
 }
 
 // 布局：仅把展示中的 1-2 个视图挂到 contentView 并 setBounds（原生合成器，切换零闪烁）
+// 标题栏像素高度：壳的 CSS px 等于桌面 DIP、不跟页面缩放；页面以 120% 放大时，标题栏也要同比放大
+// 才不会比下面的官方 UI 小一圈（40px × 1.2 = 48px）。可见侧是谁就用谁的缩放：DSH=webZoom，控制台=consoleZoom。
+function webTitlebarHeight() {
+  const pct = consoleIsOpen() ? Config.consoleZoom : Config.webZoom
+  const zoom = Number.isFinite(pct) && pct > 0 ? pct : 100
+  return Math.round(WEB_TAB_H * zoom / 100)
+}
+
 function webLayout() {
   if (!webWin || webWin.isDestroyed()) return
   // 最小化过渡期内容尺寸退化为 0×0：跳过本次布局，恢复后由 show/restore 事件重排，
@@ -7496,7 +7574,7 @@ function webLayout() {
   if (webWin.isMinimized()) return
   const [W, H] = webWin.getContentSize()
   if (W <= 0 || H <= 0) return
-  const top = WEB_TAB_H
+  const top = webTitlebarHeight()
   const availH = Math.max(0, H - top)
   for (const t of webTabs) {
     if (!t.view) continue
@@ -7654,7 +7732,12 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
   })
   try { view.setBackgroundColor('#F9FAFB') } catch { /* 旧版无此 API，忽略 */ }
   wc.on('page-title-updated', (_e, t) => { tab.title = t || 'DeepSeek Harness'; webPushState() })
-  wc.on('focus', () => { webFocusedId = id; refreshPaneOverlays() })
+  wc.on('focus', () => {
+    webFocusedId = id
+    refreshPaneOverlays()
+    // 点下面的页面内容也算"点别处"：通知窗口壳收起侧栏里展开的「⋯」动作组
+    try { if (webWin && !webWin.isDestroyed()) webWin.webContents.send('browser:page-focused') } catch { /* noop */ }
+  })
   // 页面开始导航后 DOM 与旧搜索请求都会失效；让下一次 Ctrl+F 在新文档重新注入查找条。
   wc.on('did-start-loading', () => {
     tab.findOpen = false
@@ -7679,6 +7762,8 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
       if (!t2.view.webContents.isDestroyed()) { try { t2.view.webContents.setZoomFactor(next) } catch { /* noop */ } }
     }
     Config.webZoom = Math.round(next * 100)
+    pushDshThemeTokensToShell() // 页面被 webZoom 放大后，样式用的侧栏边界要按新比例重发
+    webLayout() // 标题栏高度跟 webZoom 同比放大/缩小，页面视图顶部同步重排
     saveConfig() // 对话窗口 Ctrl+滚轮缩放同样持久化（重启不丢）
     showWebZoomOverlay(wc)
     broadcastState()
@@ -8107,6 +8192,8 @@ function openWebUi(opts = {}) {
           try { wc.toggleDevTools() } catch { /* noop */ }
         }
       })
+      // 控制台 webContents 真正拿到焦点（切回控制台 / 从别的应用回来）→ 重新校准当前页
+      wc.on('focus', () => { if (consoleIsOpen()) notifyConsoleVisible() })
     },
   })
   // 定位：上次位置仍在某个显示器工作区内 → 原位恢复；否则居中（防拔掉副屏后窗口落在屏幕外）
@@ -8170,11 +8257,21 @@ function openWebUi(opts = {}) {
   // 用户 alt-tab / 点任务栏 / 直接点窗口把 DSH 切到前台时不会走 openWebUi（那是"打开"入口），
   // 于是原来只能靠点托盘才能让图标停止闪烁。
   webWin.on('focus', () => stopFlash())
+  // 窗口重新获得焦点（alt-tab 回来）也重新校准：这条路不经过 showConsole，只靠 state 推送会漏。
+  webWin.on('focus', () => { if (consoleIsOpen()) notifyConsoleVisible() })
   // 最大化状态变化 → 重排 + 壳按钮图标/提示实时切换（□ ↔ ❐）+ 持久化
   webWin.on('maximize', () => { webLayout(); webPushState(); saveWebWindowState() })
   webWin.on('unmaximize', () => { webLayout(); webPushState(); saveWebWindowState() })
   // 壳加载完成后再补一次状态：避免窗口创建与控制台自动打开同帧时，齿轮/标题栏状态推送被丢在加载前。
-  webWin.webContents.on('did-finish-load', () => webPushState())
+  webWin.webContents.on('did-finish-load', () => {
+    webPushState()
+    // 壳页面重载后把最近一次官方主题色补回去（当前可见的那一侧：控制台开着就发控制台的）
+    if (consoleIsOpen() && lastConsoleThemeTokensJson) {
+      try { webWin.webContents.send('dshl:theme-tokens', lastConsoleThemeTokensJson) } catch { /* noop */ }
+    } else if (lastDshThemeTokensJson) {
+      try { webWin.webContents.send('dshl:theme-tokens', lastDshThemeTokensJson) } catch { /* noop */ }
+    }
+  })
   webWin.loadFile(path.join(WWWROOT, 'browser.html')).catch(() => { /* noop */ })
   webCreateTab(undefined, undefined, { loading: !!opts.loading, loadingReason: opts.loadingReason }) // 首个标签页：后台加载，挂载即显示（loading=先开状态说明页）
   if (opts.console) showConsole(opts.consolePage || 'main')
@@ -8345,7 +8442,10 @@ function stateJson() {
     zoom: Config.consoleZoom,
     cssZoom: Config.consoleZoom,
     webZoom: Config.webZoom,
-    theme: Config.theme,
+    // 控制台自己的明暗跟随 DSH 的解析结果（DSH 未采样/不在 → system 跟随系统），不再有独立主题设置
+    theme: dshResolvedTheme(),
+    titlebarColor: Config.titlebarColor || 'dsh',
+    consoleNavWidth: consoleNavWidthPx(),
     env: envDetect.envSummary(envReport),
     // Node.js 强制迁移闸门：needed=true 时界面只留「升级」和「退出启动器」
     nodeGate: nodeGateState(),
@@ -8596,6 +8696,7 @@ function onTick() {
   if (!envReady()) void refreshEnv(false)
   maybeSendUsageStats()
   expirePluginReceipts() // 动作回执超时兜底：不重启的机器上也要自己退场
+  pollManagedPluginDiskChanges() // fs.watch 漏事件兜底：插件状态文件的指纹变了就补一次状态同步
   maybeStartDeferred() // 安装完成/启动请求时环境未就绪 → 就绪后自动补启动
   if (envReady()) void maybeRepairPnpm() // pnpm 缺失/版本不匹配时后台对齐一次
   if (envReady() && server.running()) void maybeAutoInstallRecommendedPlugins() // 服务就绪时补装默认代装插件（含手机连接）
@@ -8819,6 +8920,159 @@ function isDshPageSender(event) {
   }
 }
 
+// 说明页（loading.html）挂在标签视图里：重启/启动时它才是可见页面，主题采样也要能送达顶栏。
+// 只认本机这份 wwwroot/loading.html（可带查询参数），其它 file:// 一律不算。
+function isDshlLoadingPageSender(event) {
+  try {
+    const wc = event && event.sender
+    if (!wc || wc.isDestroyed()) return false
+    const known = webTabs.some((tab) => tab && tab.view && tab.view.webContents === wc)
+    if (!known) return false
+    const url = String(wc.getURL() || '')
+    return url === LOADING_PAGE_URL || url.startsWith(LOADING_PAGE_URL + '?')
+  } catch {
+    return false
+  }
+}
+
+// 控制台页面（index.html）自己的主题采样：只认控制台那个 webContents 且必须还在本机 wwwroot 页上。
+function isConsolePageSender(event) {
+  try {
+    const wc = event && event.sender
+    if (!wc || wc.isDestroyed()) return false
+    const view = consoleSurfaceHandle && consoleSurfaceHandle.view()
+    if (!view || view.webContents !== wc) return false
+    return isLocalWwwrootUrl(wc.getURL() || '')
+  } catch {
+    return false
+  }
+}
+
+// 官方主题 token 的只读投影（DSH 页面 → 窗口壳标题栏）。只认白名单里的短 CSS 值，
+// 防止壳的 :root 被任意文本污染；读不到这些 token 时标题栏退回 browser.css 的静态色。
+const DSH_THEME_TOKEN_NAMES = [
+  '--dsw-specific-sidebar-fill',
+  '--dsw-alias-label-primary',
+  '--dsw-alias-label-secondary',
+  '--dsw-alias-border-l1',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-alias-bg-layer-1',
+  '--dsw-alias-state-error-primary',
+  '--dsw-alias-bg-base',
+  '--dsw-alias-border-l3',
+  '--dsw-alias-bg-mask-1',
+  '--dsw-mask-blur',
+  '--dsw-radius-sm',
+  '--dsw-radius-md',
+]
+let lastDshThemeTokensJson = ''
+let lastDshThemeRaw = null
+let lastConsoleThemeTokensJson = ''
+let lastConsoleThemeRaw = null
+// 最近一次展开状态的 DSH 侧栏宽度（DSH 页面 CSS px）：控制台左栏用它换算成同宽，折叠态/加载页不覆盖。
+let lastDshSidebarWidthCss = 280
+
+// DSHL 控制台（index.html）自身的明暗：永远跟随 DSH 最近一次采样解析出的深/浅色；
+// DSH 还没采样过、或当前只有说明页且拿不到时返回 system（控制台 CSS 会走 prefers-color-scheme）。
+function dshResolvedTheme() {
+  if (!lastDshThemeRaw) return 'system'
+  return lastDshThemeRaw.dark === true ? 'dark' : 'light'
+}
+
+// 控制台左侧导航宽度与 DSH 界面侧栏在屏幕上同宽：DSH 侧栏宽是页面 CSS px，乘 webZoom 得到壳上 DIP，
+// 再除以控制台自己的 CSS zoom 得到控制台页面里的 CSS px（两边缩放相同则直接相等；DSH 拖动过侧栏也跟随）。
+function consoleNavWidthPx() {
+  const webPct = Number.isFinite(Config.webZoom) && Config.webZoom > 0 ? Config.webZoom : 100
+  const conPct = Number.isFinite(Config.consoleZoom) && Config.consoleZoom > 0 ? Config.consoleZoom : 100
+  const base = Number.isFinite(lastDshSidebarWidthCss) && lastDshSidebarWidthCss > 0 ? lastDshSidebarWidthCss : 280
+  return Math.round((base * webPct / conPct) * 100) / 100
+}
+function sanitizeDshThemeTokens(payload) {
+  let raw = payload
+  if (typeof payload === 'string') {
+    if (payload.length > 4096) return null
+    try { raw = JSON.parse(payload) } catch { return null }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const source = (raw.tokens && typeof raw.tokens === 'object') ? raw.tokens : raw
+  const tokens = {}
+  for (const name of DSH_THEME_TOKEN_NAMES) {
+    const value = source[name]
+    if (typeof value !== 'string') continue
+    const text = value.trim()
+    if (!text || text.length > 160 || /[;{}<>]/u.test(text)) continue
+    tokens[name] = text
+  }
+  // 顶栏要在侧栏边界处切色：sidebarWidth 是官方 AppFrame 里 centerCol 的左边界（展开 280 / 收起 56）。
+  // 保留两位小数（不整取整——整取整会带来 ≤0.5px 的偏差）；sidebarBorderWidth 是官方 sidebarCol 的 border-right 宽度，
+  // 我们的线要从边界线左侧开始画（宽度同官方）才能同一条线，否则右偏 1~2px。
+  const rawWidth = Number(raw.sidebarWidth)
+  const width = Math.round(rawWidth * 100) / 100
+  const sidebarWidth = Number.isFinite(width) && width > 0 ? Math.min(4000, width) : 0
+  const rawBorder = Number(raw.sidebarBorderWidth)
+  const border = Math.round(rawBorder * 100) / 100
+  const sidebarBorderWidth = Number.isFinite(border) && border > 0 ? Math.min(20, border) : 0
+  const sidebarCollapsed = raw.sidebarCollapsed === true
+  const modalOpen = raw.modalOpen === true
+  const layoutReady = raw.layoutReady !== false
+  const pb = typeof raw.pageBackground === 'string' ? raw.pageBackground.trim() : ''
+  const pageBackground = pb && pb.length <= 160 && !/[;{}<>]/u.test(pb) ? pb : ''
+  // DSH 解析出的明暗（body[data-ds-dark-theme]）；DSHL 控制台页面跟随它，不再有独立的主题设置。
+  const dark = raw.dark === true
+  // loading 状态即使没有 token/宽度也要发给壳：它要撤掉旧的侧栏切分、铺页面底色。
+  if (!Object.keys(tokens).length && !sidebarWidth && layoutReady) return null
+  return { tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark }
+}
+
+/** 把官方页面里量到的 CSS px 宽度换算成窗口壳的 CSS px：DSH 页面有 webZoom（zoomFactor）放大。 */
+function dshThemeTokensForShell(cleaned) {
+  const zoom = Number.isFinite(Config.webZoom) && Config.webZoom > 0 ? Config.webZoom : 100
+  const scale = (value) => Math.round((Number(value) || 0) * zoom / 100 * 100) / 100
+  return JSON.stringify({
+    tokens: cleaned.tokens,
+    sidebarWidth: scale(cleaned.sidebarWidth),
+    sidebarBorderWidth: scale(cleaned.sidebarBorderWidth),
+    sidebarCollapsed: cleaned.sidebarCollapsed === true,
+    modalOpen: cleaned.modalOpen === true,
+    layoutReady: cleaned.layoutReady !== false,
+    pageBackground: cleaned.pageBackground || '',
+    webZoom: zoom,
+  })
+}
+// 控制台页面用 CSS zoom（不是 zoomFactor）：getBoundingClientRect 量到的宽度/边框已含缩放，
+// 主进程不能再乘 Config.webZoom，只原样转发（webZoom 填 100，壳里按 webZoom 缩放的变量对控制台不生效）。
+function consoleThemeTokensForShell(cleaned) {
+  return JSON.stringify({
+    tokens: cleaned.tokens,
+    sidebarWidth: cleaned.sidebarWidth,
+    sidebarBorderWidth: cleaned.sidebarBorderWidth,
+    sidebarCollapsed: false,
+    modalOpen: false,
+    layoutReady: true,
+    pageBackground: cleaned.pageBackground || '',
+    webZoom: 100,
+  })
+}
+function sendThemeTokensToShell(json) {
+  if (!json) return
+  if (webWin && !webWin.isDestroyed()) {
+    try { webWin.webContents.send('dshl:theme-tokens', json) } catch { /* noop */ }
+  }
+}
+function pushDshThemeTokensToShell() {
+  if (!lastDshThemeRaw) return
+  lastDshThemeTokensJson = dshThemeTokensForShell(lastDshThemeRaw)
+  // 控制台可见时顶栏跟随控制台主题；DSH 页面的最新采样只记账，切回 DSH（hideConsole）时再补发。
+  if (consoleIsOpen()) return
+  sendThemeTokensToShell(lastDshThemeTokensJson)
+}
+function pushConsoleThemeToShell() {
+  if (!lastConsoleThemeRaw) return
+  lastConsoleThemeTokensJson = consoleThemeTokensForShell(lastConsoleThemeRaw)
+  if (!consoleIsOpen()) return
+  sendThemeTokensToShell(lastConsoleThemeTokensJson)
+}
+
 function registerIpc() {
     // 更新窗口专用通道：与 dsh:cmd 完全分开，避免把「内部工具窗口」塞进信任表
   // （trust.decideCommand 对无法归类的发送方一律 deny，这是有测试守护的安全不变量）。
@@ -8959,6 +9213,36 @@ function registerIpc() {
       log('file-open: 异常：' + message)
       return JSON.stringify({ ok: false, error: message })
     }
+  })
+
+  // 官方主题 token 的只读转发：DSH 页面 / 说明页 preload 采样 → 主进程 → 窗口壳的标题栏。
+  ipcMain.on('dshl:theme-tokens', (event, payload) => {
+    try {
+      if (!isDshPageSender(event) && !isDshlLoadingPageSender(event)) return
+      const cleaned = sanitizeDshThemeTokens(payload)
+      if (!cleaned) return
+      const prevTheme = dshResolvedTheme()
+      const prevNavWidth = consoleNavWidthPx()
+      lastDshThemeRaw = cleaned
+      // 只记展开态、已就绪页面的侧栏宽度（折叠态 56 / 加载页 0 不算），控制台左栏跟随它
+      if (cleaned.layoutReady && !cleaned.sidebarCollapsed && cleaned.sidebarWidth > 0) {
+        lastDshSidebarWidthCss = cleaned.sidebarWidth
+      }
+      pushDshThemeTokensToShell()
+      // 控制台页面跟随 DSH 明暗/侧栏宽度：只有控制台可见时才推完整 state（拖动 DSH 侧栏每帧都会变化，
+      // 隐藏时别触发全量 stateJson/插件清单重建；下次打开控制台 showConsole 会广播最新状态）。
+      if (consoleIsOpen() && (dshResolvedTheme() !== prevTheme || consoleNavWidthPx() !== prevNavWidth)) broadcastState()
+    } catch { /* noop */ }
+  })
+  // 控制台页面（index.html）的主题采样 → 只在控制台可见时覆盖标题栏。
+  ipcMain.on('dshl:console-theme', (event, payload) => {
+    try {
+      if (!isConsolePageSender(event)) return
+      const cleaned = sanitizeDshThemeTokens(payload)
+      if (!cleaned) return
+      lastConsoleThemeRaw = cleaned
+      pushConsoleThemeToShell()
+    } catch { /* noop */ }
   })
 
 ipcMain.handle('dsh:cmd', async (event, name, value) => {
@@ -9107,12 +9391,14 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
             Config.consoleZoom = z
             saveConfig()
           }
+          webLayout() // 控制台可见时标题栏高度跟 consoleZoom 同比放大/缩小
           broadcastState()
           return '{}'
         }
         case 'resetZoom': {
           Config.consoleZoom = defaultWebZoomPct()
           saveConfig()
+          webLayout()
           broadcastState()
           return '{}'
         }
@@ -9121,6 +9407,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           // 对话界面缩放：50-300，同步应用到所有 DSH 页面视图；用户设置持久化（重启不丢）
           if (Number.isInteger(z) && z >= 50 && z <= 300) {
             Config.webZoom = z
+            pushDshThemeTokensToShell() // 页面 zoom 改了：侧栏边界按新比例重发
             let first = null
             for (const t of webTabs) {
               const wc = t.view.webContents
@@ -9129,6 +9416,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
               if (!first) first = wc
             }
             if (first) showWebZoomOverlay(first)
+            webLayout() // 标题栏高度跟 webZoom 同比放大/缩小
             saveConfig() // 用户设置持久化：重启后仍保持该缩放
           }
           broadcastState()
@@ -9137,6 +9425,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         case 'resetWebZoom': {
           const z = defaultWebZoomPct()
           Config.webZoom = z
+          pushDshThemeTokensToShell()
           let first = null
           for (const t of webTabs) {
             const wc = t.view.webContents
@@ -9145,15 +9434,16 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
             if (!first) first = wc
           }
           if (first) showWebZoomOverlay(first)
+          webLayout() // 标题栏高度跟 webZoom 同比放大/缩小
           saveConfig()
           broadcastState()
           return '{}'
         }
-        case 'setTheme': {
-          if (value === 'light' || value === 'dark' || value === 'system') {
-            Config.theme = value
-            // 主题设置同时驱动：原生标题栏（DSHL 控制台）、tab 栏壳（prefers-color-scheme）与托盘图标
-            try { nativeTheme.themeSource = value } catch { /* noop */ }
+        case 'setTitlebarColor': {
+          // 标题栏颜色：只有 DSHL 自身标题栏的手动覆盖（跟随 DSH / 亮色 / 暗色）；不动 DSH 页面主题，
+          // 也不再写 nativeTheme.themeSource（nativeTheme 始终跟随系统，DSH 的「跟随系统」才看得到真实系统深浅色）。
+          if (value === 'dsh' || value === 'light' || value === 'dark') {
+            Config.titlebarColor = value
             saveConfig()
           }
           broadcastState()
@@ -9187,7 +9477,9 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           const zoomDefault = defaultWebZoomPct()
           Config.consoleZoom = zoomDefault
           Config.webZoom = zoomDefault
-          Config.theme = 'light'
+          pushDshThemeTokensToShell()
+          webLayout()
+          Config.titlebarColor = 'dsh'
           Config.notify = true
           Config.autoRestart = true
           const portBefore = PORT
@@ -9245,6 +9537,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
               if (wc.isDestroyed()) continue
               try { wc.setZoomFactor(Config.webZoom / 100) } catch { /* noop */ }
             }
+            webLayout() // 缩放回默认值后标题栏高度同步
           }
           saveConfig()
           broadcastState()
@@ -9432,7 +9725,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         // "装完插件 DSH 就起不来" 的直接来源（详见 PROFILE_BUSY_ERROR 上方的说明）。
         case 'pluginsSetSetupChoice': return JSON.stringify(setPluginSetupChoice(value && value.choice, value && value.selectedIds))
         case 'pluginsGetState': return JSON.stringify(buildPluginCatalog(market.getState(), Config.pluginNotes))
-        case 'pluginCheckUpdates': return JSON.stringify(await checkManagedPluginUpdates())
+        case 'pluginCheckUpdates': return JSON.stringify(await checkManagedPluginUpdates(value && typeof value === 'object' ? value : {}))
         case 'pluginSetNote': return JSON.stringify(setManagedPluginNote(value && value.id, value && value.text))
         case 'pluginsApplyRestart': return JSON.stringify(await withProfileOp('重启生效', () => applyPendingPluginChanges()))
         // 插件冲突急救：安全模式 / 按插件隔离 / 恢复 Profile。三者都走 profile 写锁。
@@ -10203,11 +10496,11 @@ function systemZoom() {
   return 100
 }
 
-// 对话界面默认缩放：仍按系统 DPI 收敛到 100–125%；控制台缩放不参与这个推导。
-// 锚点：系统 150% → 125%，避免 100% 系统缩到 83%、200% 系统放到 167%。
+// 控制台与对话界面的默认缩放同源：系统缩放 ×0.8，再收敛到 100–125%。
+// 锚点：系统 150% → 120%（实机 4K@150% 校准）；125% 及以下 → 100，160% 及以上 → 125。
 // 「控制台缩放」和「对话界面缩放」的默认值都取自这里（见 init()），两者同源同值。
 function defaultWebZoomPct() {
-  const corrected = Math.round(systemZoom() * (IS_WIN ? 100 / 120 : 1))
+  const corrected = Math.round(systemZoom() * (IS_WIN ? 100 / 125 : 1))
   return Math.min(Math.max(corrected, 100), 125)
 }
 
@@ -10226,6 +10519,7 @@ function scheduleManagedPluginStateSync() {
     } catch (err) {
       log('plugins: 同步 DSH 市场禁用状态失败：' + ((err && err.message) || String(err)))
     }
+    try { pluginDiskStamp = managedPluginDiskStamp() } catch { /* noop */ }
     broadcastState()
   }, 400)
 }
@@ -10247,6 +10541,27 @@ function watchManagedPluginState() {
   add(market, (name) => name === 'state.json')
 }
 
+// fs.watch 在 Windows 上可能漏事件（原子重写走临时文件 + rename，事件里的文件名可能对不上）。
+// 每轮看护再比一次插件状态文件的指纹，变了就补跑同一套同步 —— 实时刷新不能只押在一种信号上。
+let pluginDiskStamp = ''
+function managedPluginDiskStamp() {
+  const parts = []
+  const add = (file) => { try { const st = fs.statSync(file); parts.push(st.mtimeMs + ':' + st.size) } catch { parts.push('-') } }
+  add(DSH_PROFILE_PACKAGE)
+  add(DSH_PROFILE_PATCH)
+  add(path.join(DSH_PROFILE_DIR, '.dsh-market', 'state.json'))
+  const names = MANAGED_NPM_PLUGINS.map((d) => d.npm).concat([market.PLUGIN_NAME], profileTargetNamesCached())
+  for (const name of names) add(path.join(DSH_PROFILE_DIR, 'node_modules', ...String(name).split('/'), 'package.json'))
+  return parts.join('|')
+}
+function pollManagedPluginDiskChanges() {
+  if (SELF_TEST) return
+  const stamp = managedPluginDiskStamp()
+  if (stamp === pluginDiskStamp) return
+  if (pluginDiskStamp) scheduleManagedPluginStateSync()
+  pluginDiskStamp = stamp
+}
+
 // DSH 更新检查的节奏定时器：周期由 dsh-update.checkTickMs() 按当前渠道给出（alpha 1 小时 / latest 6 小时）。
 // 单独抽成函数是因为换渠道必须重新武装 —— 否则切到 alpha 后要等下次启动才享受到 1 小时节奏。
 let dshCheckTimer = null
@@ -10266,8 +10581,8 @@ function init() {
   const zoomDefault = defaultWebZoomPct()
   if (!consoleZoomLoaded) Config.consoleZoom = zoomDefault
   if (!webZoomLoaded) Config.webZoom = zoomDefault
-  // 主题设置驱动原生标题栏与所有渲染进程的 prefers-color-scheme（tab 栏壳深色变量随之生效）
-  try { nativeTheme.themeSource = Config.theme } catch { /* noop */ }
+  // 不再把 nativeTheme.themeSource 跟任何 DSHL 配置绑定：它保持系统默认，DSH 的「跟随系统」才看得到真实系统深浅色；
+  // 说明页 / 窗口壳兜底 / 托盘也自然跟随系统。DSHL 标题栏颜色由 Config.titlebarColor 在壳里单独处理。
   // 移除默认应用菜单：其 Ctrl+R 加速键会重载"壳窗口"而非对话页面（视图在主进程持有，壳重载≠页面刷新）。
   // 刷新统一走 F5 / Ctrl+R（页面级）/ 顶栏 ↻ 按钮；改用前后行为一致。
   try { Menu.setApplicationMenu(null) } catch { /* noop */ }

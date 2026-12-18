@@ -1,6 +1,24 @@
 /* DSHL 浏览器壳样式（Edge 式：壳仅绘制 tab 条与分隔条，页面视图由主进程原生挂载） */
 :root {
   --bg: #F9FAFB;
+  --bg-main: #FFFFFF; /* 主区底色（官方 --dsw-alias-bg-base 的静态兜底） */
+  --sidebar-divider: rgba(0, 0, 0, 0.12); /* 官方 --dsw-alias-border-l3 的静态兜底 */
+  --dshl-sidebar-width: 0px; /* 由 DSH 页面实测的官方 centerCol.left 写入 */
+  --dshl-sidebar-border-width: 0.5px; /* 官方 sidebarCol border-right 的宽度（主进程乘过 webZoom） */
+  --dshl-mask-color: rgba(0, 0, 0, 0.24); /* 官方 --dsw-alias-bg-mask-1 的静态兜底（Modal 蒙层） */
+  --dshl-mask-blur: none; /* 官方 --dsw-mask-blur 的静态兜底 */
+  /* 标题栏跟随当前可见页面的缩放（DSH webZoom / 控制台 consoleZoom）：由 browser.js 的 applyTitlebarScale 写入。
+     例子：120% → 标题栏 48px、按钮 33.6px、间距 9.6px，与下面被放大的 DSH 官方 UI 同大。 */
+  --dshl-ui-scale: 1;
+  --dshl-bar-h: calc(40px * var(--dshl-ui-scale)); /* 与 main.js webTitlebarHeight() 保持一致 */
+  --dshl-bar-pad: calc(8px * var(--dshl-ui-scale));
+  --dshl-bar-gap: calc(8px * var(--dshl-ui-scale));
+  --dshl-bar-btn-h: calc(28px * var(--dshl-ui-scale)); /* 官方 sm 按钮 28px × 缩放 */
+  --dshl-radius-sm: 8px; /* = 官方 --dsw-radius-sm */
+  --dshl-radius-md: 12px; /* = 官方 --dsw-radius-md（高 36px 的按钮） */
+  --dshl-sidebar-icon-size: calc(28px * var(--dshl-ui-scale));
+  --dshl-sidebar-icon-radius: calc(var(--dshl-radius-sm, 8px) * var(--dshl-ui-scale));
+  --dshl-sidebar-icon-font: calc(14px * var(--dshl-ui-scale));
   --card: #FFFFFF;
   --border: rgba(0, 0, 0, 0.1);
   --border-soft: rgba(0, 0, 0, 0.04);
@@ -16,9 +34,65 @@
   --ratio: 0.5;
 }
 
+/* 标题栏颜色手动覆盖（设置页「标题栏颜色」= 亮色 / 暗色）：!important 盖过 applyDshThemeTokens 写在
+   html 内联 style 上的 token；侧栏切分宽度/分割线位置等几何变量不覆盖，仍按当前页面实测对齐。 */
+html[data-dshl-titlebar-color="light"] {
+  --bg: #F9FAFB !important;
+  --bg-main: #FFFFFF !important;
+  --dshl-page-bg: #FFFFFF !important;
+  --sidebar-divider: rgba(0, 0, 0, 0.12) !important;
+  --dshl-mask-color: rgba(0, 0, 0, 0.24) !important;
+  --dshl-mask-blur: none !important;
+  --card: #FFFFFF !important;
+  --border: rgba(0, 0, 0, 0.1) !important;
+  --border-soft: rgba(0, 0, 0, 0.04) !important;
+  --text-primary: #0F1115 !important;
+  --text-secondary: #61666B !important;
+  --brand: #4D6BFE !important;
+  --brand-hover: #5686FE !important;
+  --ghost-hover: rgba(38, 49, 72, 0.06) !important;
+  --ghost-active: rgba(38, 49, 72, 0.1) !important;
+  --danger: #B42318 !important;
+  --danger-soft: #FEE4E2 !important;
+}
+html[data-dshl-titlebar-color="dark"] {
+  --bg: #353536 !important;
+  --bg-main: #151517 !important;
+  --dshl-page-bg: #151517 !important;
+  --sidebar-divider: rgba(255, 255, 255, 0.16) !important;
+  --dshl-mask-color: rgba(0, 0, 0, 0.5) !important;
+  --dshl-mask-blur: none !important;
+  --card: #2B2B2C !important;
+  --border: rgba(255, 255, 255, 0.12) !important;
+  --border-soft: rgba(255, 255, 255, 0.06) !important;
+  --text-primary: #F9FAFB !important;
+  --text-secondary: #D3D5D6 !important;
+  --brand: #5686FE !important;
+  --brand-hover: #679EFE !important;
+  --ghost-hover: rgba(255, 255, 255, 0.08) !important;
+  --ghost-active: rgba(255, 255, 255, 0.14) !important;
+  --danger: #FF9C94 !important;
+  --danger-soft: rgba(255, 108, 96, 0.18) !important;
+}
+/* 手动固定亮色/暗色时：整条标题栏就是纯色（和最初 DSHL 标题栏一样），
+   不与 DSH 同步——不按侧栏边界切色、不画延伸到顶的分割线、也不跟 DSH 的 Modal 蒙层。 */
+html[data-dshl-titlebar-color="light"] #tabbar,
+html[data-dshl-titlebar-color="dark"] #tabbar {
+  background: var(--bg) !important;
+}
+html[data-dshl-titlebar-color="light"] #tabbar::after,
+html[data-dshl-titlebar-color="dark"] #tabbar::after,
+html[data-dshl-titlebar-color="light"] #tabbar::before,
+html[data-dshl-titlebar-color="dark"] #tabbar::before {
+  display: none !important;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #353536;
+    --bg-main: #151517;
+    --sidebar-divider: rgba(255, 255, 255, 0.16);
+    --dshl-mask-color: rgba(0, 0, 0, 0.5);
     --card: #2B2B2C;
     --border: rgba(255, 255, 255, 0.12);
     --border-soft: rgba(255, 255, 255, 0.06);
@@ -52,14 +126,32 @@ body {
 body:not(.ready) #tabbar { visibility: hidden; }
 
 #tabbar {
+  position: relative;
   display: flex;
   align-items: stretch;
-  gap: 4px;
-  height: 42px; /* 38px × 130% ≈ 49px，再 × 85% ≈ 41.65 → 取整 42px；与 main.js WEB_TAB_H 保持一致 */
-  padding: 0 0 0 8px; /* 右侧窗口按钮组贴窗缘（Edge 式） */
+  gap: calc(4px * var(--dshl-ui-scale));
+  height: var(--dshl-bar-h); /* 40px × 当前页面缩放（120% → 48px）；与 main.js webTitlebarHeight() 一致 */
+  padding: 0 0 0 var(--dshl-bar-pad); /* 左侧留 8px×缩放；最右窗口控制按钮保持原来的 Edge 式贴边 */
   background: var(--bg);
-  border-bottom: 1px solid var(--border-soft);
   -webkit-app-region: drag;
+}
+
+/* 官方把侧栏填色（--dsw-specific-sidebar-fill）用在 title-row；但主区底色是 --dsw-alias-bg-base（更暗/更白）。
+   顶栏横跨两者，所以要按实测侧栏边界切开：左=侧栏色、右=主区色，并把侧栏的 0.5px 分割线延伸到顶。
+   （不改官方 DOM：边界 x 来自官方 centerCol 的实测 left，主题色来自官方 CSS 变量。） */
+html.dshl-sidebar-measured #tabbar {
+  background: linear-gradient(to right, var(--bg) 0 var(--dshl-sidebar-width), var(--bg-main) var(--dshl-sidebar-width));
+}
+html.dshl-sidebar-measured #tabbar::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* 官方的 border-right 画在边界的左侧：从 边界−宽度 到 边界，才和从 y=40 开始的官方线同一条。 */
+  left: calc(var(--dshl-sidebar-width) - var(--dshl-sidebar-border-width));
+  width: var(--dshl-sidebar-border-width);
+  background: var(--sidebar-divider);
+  pointer-events: none;
 }
 
 .drag-space {
@@ -75,13 +167,13 @@ body:not(.ready) #tabbar { visibility: hidden; }
   flex: none;
   max-width: 60%;
   height: 100%;
-  padding: 0 14px;
+  padding: 0 calc(14px * var(--dshl-ui-scale));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-primary);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: calc(13px * var(--dshl-ui-scale));
   -webkit-app-region: drag;
 }
 
@@ -161,14 +253,16 @@ body:not(.ready) #tabbar { visibility: hidden; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 100%;
-  padding: 0 14px;
+  /* 与官方 sm 按钮同款：28px 高 + 8px 圆角（--dsw-radius-sm），随当前页面缩同比放大；在标题栏里垂直居中 */
+  height: var(--dshl-bar-btn-h);
+  align-self: center;
+  padding: 0 calc(10px * var(--dshl-ui-scale));
   border: none;
-  border-radius: 0; /* Edge 式直角 */
+  border-radius: calc(var(--dshl-radius-sm, 8px) * var(--dshl-ui-scale));
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: calc(13px * var(--dshl-ui-scale));
   cursor: pointer;
   -webkit-app-region: no-drag;
 }
@@ -182,14 +276,19 @@ body:not(.ready) #tabbar { visibility: hidden; }
 /* 刷新 / 重启：统一「图标 + 文字」（图标 13px 描边，文案 12.5px；间距 6px） */
 .bar-btn.fix,
 .bar-btn.restart {
-  gap: 6px;
-  padding: 0 12px;
-  font-size: 12.5px;
+  gap: calc(6px * var(--dshl-ui-scale));
+  padding: 0 calc(10px * var(--dshl-ui-scale));
+  font-size: calc(12.5px * var(--dshl-ui-scale));
   line-height: 1;
   -webkit-app-region: no-drag;
 }
 .bar-btn.fix svg,
-.bar-btn.restart svg { flex: none; display: block; }
+.bar-btn.restart svg {
+  flex: none;
+  display: block;
+  width: calc(13px * var(--dshl-ui-scale));
+  height: calc(13px * var(--dshl-ui-scale));
+}
 
 /* 刷新按钮：页面空白时琥珀警示 */
 .bar-btn.fix.warn {
@@ -208,7 +307,7 @@ body:not(.ready) #tabbar { visibility: hidden; }
   background: var(--danger);
   color: #fff;
   font-weight: 600;
-  border-radius: 6px;
+  border-radius: calc(var(--dshl-radius-sm, 8px) * var(--dshl-ui-scale));
 }
 .bar-btn.plugin-recovery.warn:hover { background: #C81010; color: #fff; }
 
@@ -217,20 +316,33 @@ body:not(.ready) #tabbar { visibility: hidden; }
   flex: none;
   display: flex;
   align-items: stretch;
+  gap: var(--dshl-bar-gap); /* DSH 风格功能按钮之间统一 8px×缩放；右侧窗口三键是独立的 .win-controls */
+  height: 100%;
+  -webkit-app-region: no-drag;
+}
+
+/* 最小化 / 最大化 / 关闭：保持原来的 Windows/Edge 式窗口控制（46×全高、直角、三键相连、贴右缘），
+   不套用 DSH 的 28px 圆角样式。 */
+.win-controls {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
   height: 100%;
   -webkit-app-region: no-drag;
 }
 
 .win-btn {
-  width: 46px;
-  height: 100%;
+  width: calc(36px * var(--dshl-ui-scale));
+  height: var(--dshl-bar-btn-h);
+  align-self: center;
   padding: 0;
   border: none;
-  border-radius: 0;
+  border-radius: calc(var(--dshl-radius-sm, 8px) * var(--dshl-ui-scale));
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font);
-  font-size: 14px;
+  font-size: calc(14px * var(--dshl-ui-scale));
   line-height: 1;
   cursor: pointer;
   display: inline-flex;
@@ -242,14 +354,32 @@ body:not(.ready) #tabbar { visibility: hidden; }
 .win-btn:hover { background: var(--ghost-hover); }
 .win-btn.close:hover { background: #EC1313; color: #FFFFFF; }
 
+/* 窗口三键保持原来的 46px 全高直角（覆盖 .win-btn 的 DSH 风格 28px 圆角） */
+#btnMin,
+#btnMax,
+#btnClose {
+  width: 46px;
+  height: 100%;
+  align-self: stretch;
+  padding: 0;
+  gap: 0;
+  border-radius: 0;
+}
+
 /* 控制台开关：图标 + 文字（右侧窗口按钮组里唯一的带字按钮），激活时高亮为品牌色 */
 .win-btn.console-btn {
   width: auto;
   flex: none;
-  gap: 6px;
-  padding: 0 12px;
+  gap: calc(4px * var(--dshl-ui-scale));
+  padding: 0 calc(10px * var(--dshl-ui-scale));
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: calc(13px * var(--dshl-ui-scale));
+}
+.win-btn.console-btn svg {
+  flex: none;
+  display: block;
+  width: calc(15px * var(--dshl-ui-scale));
+  height: calc(15px * var(--dshl-ui-scale));
 }
 .win-btn.console-btn:hover { color: var(--text-primary); }
 .win-btn.console-btn.active { color: var(--brand); background: var(--ghost-active); }
@@ -264,12 +394,11 @@ body:not(.ready) #tabbar { visibility: hidden; }
 .win-btn.update-badge {
   width: auto;
   flex: none;
-  margin-right: 6px;
-  padding: 0 12px;
+  padding: 0 calc(10px * var(--dshl-ui-scale));
   border-radius: 999px;
   color: #FFFFFF;
   background: #61666B;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--dshl-ui-scale));
   font-weight: 600;
 }
 
@@ -281,14 +410,14 @@ body:not(.ready) #tabbar { visibility: hidden; }
 /* 窄窗口下优先保住窗口按钮组的可用宽度：标题栏空间不够时收起「控制台」二字 */
 @media (max-width: 760px) {
   .console-btn-label { display: none; }
-  .win-btn.console-btn { width: 46px; padding: 0; gap: 0; }
+  .win-btn.console-btn { width: calc(36px * var(--dshl-ui-scale)); padding: 0; gap: 0; }
 }
 
 /* ---------- 分隔条（位于两个原生视图之间的缝隙，壳在此接收拖拽） ---------- */
 
 #divider {
   position: fixed;
-  top: 42px; /* 与 #tabbar 高度一致 */
+  top: var(--dshl-bar-h); /* 与 #tabbar 高度一致（随当前页面缩放） */
   bottom: 0;
   width: 5px;
   left: calc(var(--ratio) * 100% - 2.5px);
@@ -300,3 +429,48 @@ body:not(.ready) #tabbar { visibility: hidden; }
 #divider:hover, #divider.dragging { background: var(--brand); }
 
 #divider.hidden { display: none; }
+
+/* ---------- 侧栏收起时的「刷新 / 重启」折叠组 ---------- */
+/* 展开的侧栏：快速动作仍在原来的流式位置（.quick-actions 只是包住原来的两个按钮）。 */
+.quick-actions { display: flex; align-items: stretch; flex: none; height: 100%; gap: var(--dshl-bar-gap); -webkit-app-region: no-drag; }
+
+/* 收起时默认只剩一个「⋯」按钮（btnActionsToggle，由 browser.js 的 render 切换 .hidden）；
+   点开后才把整组放回收起后的侧栏右侧（红框区域）。
+   ⚠ 不能用 position:absolute：Electron 的窗口拖拽区对绝对定位在 -webkit-app-region:drag 里的
+   子树不重新做 hit-test 排除，实测按钮会点不了（CUA 真机点击复现）。用 flex 流 + margin 推过去。 */
+html.dshl-sidebar-collapsed:not(.dshl-actions-open) .quick-actions { display: none; }
+html.dshl-sidebar-collapsed.dshl-actions-open .quick-actions { height: var(--dshl-bar-h); align-items: stretch; }
+
+/* 收起后的「⋯」跟标题栏其他功能按钮同规格（官方 sm：28×28 / 8px 圆角，再随标题栏缩放同比放大），
+   垂直居中在标题栏里（上下各 6px×缩放 的空隙）。用 margin 在侧栏列里居中（保持流内，才可点）。 */
+html.dshl-sidebar-collapsed #btnActionsToggle {
+  flex: none;
+  margin-left: calc(var(--dshl-sidebar-width) / 2 - var(--dshl-sidebar-icon-size) / 2 - var(--dshl-bar-pad));
+  width: var(--dshl-sidebar-icon-size);
+  height: var(--dshl-sidebar-icon-size);
+  border-radius: var(--dshl-sidebar-icon-radius);
+  padding: 0;
+  font-size: var(--dshl-sidebar-icon-font);
+  line-height: 1;
+  color: var(--text-primary);
+  align-self: center;
+}
+/* 点开后：给「⋯」补上右边距（已含 gap 4px×缩放的补偿），让 quick-actions 恰好从 边界+6px×缩放 开始 */
+html.dshl-sidebar-collapsed.dshl-actions-open #btnActionsToggle {
+  margin-right: calc(var(--dshl-sidebar-width) / 2 - var(--dshl-sidebar-icon-size) / 2 + calc(2px * var(--dshl-ui-scale)));
+}
+
+/* 加载/重启阶段（layoutReady=false，官方 AppFrame 还没挂）：整条顶栏用页面当前底色，不显示旧的侧栏切分/线。 */
+html.dshl-page-loading #tabbar { background: var(--dshl-page-bg, var(--bg-main)); }
+html.dshl-page-loading #tabbar::after { display: none; }
+
+/* 官方 Modal / 设置面板打开时页面会被 --dsw-alias-bg-mask-1 的蒙层压暗；顶栏在页面之外，要补同一层蒙层。 */
+html.dshl-modal-open #tabbar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  background: var(--dshl-mask-color);
+  backdrop-filter: var(--dshl-mask-blur);
+  pointer-events: none;
+}

@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld('browserBridge', {
   onState: (cb) => ipcRenderer.on('browser:state', (_e, s) => { try { cb(s) } catch { /* noop */ } }),
   // 状态说明页的步骤进度（主进程在真实检查点推；页面按自己的 reason 过滤）
   onLoadingProgress: (cb) => ipcRenderer.on('loading:progress', (_e, p) => { try { cb(p) } catch { /* noop */ } }),
+  // 窗口壳顶栏跟随官方主题：主进程转来 DSH 页面 CSS 变量的采样值（JSON 字符串，只读）
+  onThemeTokens: (cb) => ipcRenderer.on('dshl:theme-tokens', (_e, json) => { try { cb(json) } catch { /* noop */ } }),
+  // 页面视图获得焦点（用户点了下面的 DSH 内容）——窗口壳据此收起侧栏展开的「⋯」动作组
+  onPageFocused: (cb) => ipcRenderer.on('browser:page-focused', () => { try { cb() } catch { /* noop */ } }),
 })
 
 // ---------- 桌面壳桥（可选，默认关闭；由主进程 Config.desktopShell + 桥就绪共同门控） ----------
@@ -432,3 +436,166 @@ function installFileOpenShortcut(origin) {
 
 const fileOpenOrigin = readFileOpenOrigin()
 if (fileOpenOrigin) installFileOpenShortcut(fileOpenOrigin)
+
+// ---------- 标题栏跟随官方主题：只读采样 DSH 页面的 CSS 变量 ----------
+// 官方把主题颜色放在 document.body 的 CSS 自定义属性上（--dsw-specific-sidebar-fill 的官方说明
+// 就是「Sidebar column and title-row background」）。这里只读现成的样式、转给窗口壳的 42px 顶栏；
+// 不往官方 DOM 里加任何东西，官方改布局/换主题也不会冲突。变量读不到就退回 browser.css 的静态色。
+const THEME_TOKEN_NAMES = [
+  '--dsw-specific-sidebar-fill',
+  '--dsw-alias-label-primary',
+  '--dsw-alias-label-secondary',
+  '--dsw-alias-border-l1',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-alias-bg-layer-1',
+  '--dsw-alias-state-error-primary',
+  '--dsw-alias-bg-base',
+  '--dsw-alias-border-l3',
+  '--dsw-alias-bg-mask-1',
+  '--dsw-mask-blur',
+  '--dsw-radius-sm',
+  '--dsw-radius-md',
+]
+
+function installThemeTokenSampler() {
+  try {
+    if (typeof location === 'undefined') return
+    // DSH 页面才采；DSHL 自己的 loading.html（重启/启动说明页）也要采——它就是重启时的可见页面。
+    const locProto = String(location.protocol || '')
+    const isDshlLoading = locProto === 'file:' && /\/loading\.html$/i.test(String(location.pathname || ''))
+    if (!/^https?:$/.test(locProto) && !isDshlLoading) return
+    if (typeof getComputedStyle !== 'function' || typeof document === 'undefined') return
+    let begun = false
+    const begin = () => {
+      try {
+        // preload 时 body 可能为 null：DOMContentLoaded 与 load 两个监听都会调用 begin，只允许真正启动一次，
+        // 否则会各跑一套 MutationObserver/ResizeObserver/500ms 定时器并重复发 IPC。
+        if (begun) return
+        if (!document.body) return
+        begun = true
+        let last = ''
+        let scheduled = false
+        const read = () => {
+          scheduled = false
+          try {
+            const style = getComputedStyle(document.body)
+            const tokens = {}
+            for (const name of THEME_TOKEN_NAMES) {
+              const value = String(style.getPropertyValue(name) || '').trim()
+              if (value) tokens[name] = value
+            }
+            // 侧栏与主区的分界 x：官方 AppFrame 的 centerCol 左边就是侧栏占掉的宽度（展开 280 / 收起 56）。
+            // 用它把 40px 顶栏切成「侧栏色 + 主区色」，并补上贯穿到顶的侧栏分割线。
+            // 侧栏的 border-right 画在边界线左侧（宽度 0.5px）：还要把 borderRightWidth 一起采回去，
+            // 否则我们补的线会往右偏 1~2px（截图实测偏 2px）。保持在页面 CSS px，主进程再乘 webZoom。
+            let sidebarWidth = 0
+            let sidebarBorderWidth = 0
+            let sidebarCollapsed = false
+            let modalOpen = false
+            try {
+              const center = document.querySelector('[class*="_centerCol"]')
+              if (center) {
+                const left = center.getBoundingClientRect().left
+                if (Number.isFinite(left) && left > 0) sidebarWidth = Math.round(left * 100) / 100
+              }
+              const sidebar = document.querySelector('[class*="_sidebarCol"]')
+              if (sidebar) {
+                const border = parseFloat(getComputedStyle(sidebar).borderRightWidth) || 0
+                if (border > 0 && border < 20) sidebarBorderWidth = Math.round(border * 100) / 100
+              }
+            } catch { /* noop */ }
+            try {
+              // 官方 AppFrame 在侧栏收起时会在 frame 上写 data-sidebar-collapsed；宽度 <150 作兜底。
+              sidebarCollapsed = document.querySelector('[data-sidebar-collapsed]') !== null
+                || (sidebarWidth > 0 && sidebarWidth < 150)
+            } catch { /* noop */ }
+            try {
+              // 官方 Modal / 设置面板都是 role=dialog[aria-modal=true]；它出现时页面会被 --dsw-alias-bg-mask-1 蒙层压暗，
+              // 我们的 40px 顶栏在页面之外，要跟着一起蒙上同样的遮罩才不脱节。
+              modalOpen = document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+            } catch { /* noop */ }
+            ensureCenterObserver()
+            // 加载/重启阶段官方 AppFrame 还没挂上（或正在换 generation）：centerCol 不存在 → layoutReady=false。
+            // 这时不能继续用旧的 split（侧栏色 + 分割线）——要让窗口壳知道「现在没有侧栏布局」并铺页面当前底色。
+            const layoutReady = sidebarWidth > 0
+            const pageBackground = String(style.backgroundColor || '').trim()
+            // DSH 解析后的明暗：DSH 会写 html[data-ds-theme-source] 与 body[data-ds-dark-theme]；
+            // 说明页等没有 DSH 标记的页面退回 prefers-color-scheme（此时跟随系统/原生主题）。
+            let dark = false
+            try {
+              const source = document.documentElement && document.documentElement.dataset
+                ? document.documentElement.dataset.dsThemeSource : ''
+              if (source === 'light' || source === 'dark' || source === 'system') {
+                dark = !!(document.body && typeof document.body.hasAttribute === 'function' && document.body.hasAttribute('data-ds-dark-theme'))
+              } else if (typeof matchMedia === 'function') {
+                const mq = matchMedia('(prefers-color-scheme: dark)')
+                dark = !!(mq && mq.matches)
+              }
+            } catch { /* noop */ }
+            if (!Object.keys(tokens).length && !layoutReady && !pageBackground) return
+            const json = JSON.stringify({ tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark })
+            if (json === last) return
+            last = json
+            ipcRenderer.send('dshl:theme-tokens', json)
+          } catch { /* noop */ }
+        }
+        const schedule = () => {
+          if (scheduled) return
+          scheduled = true
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(read)
+          else setTimeout(read, 60)
+        }
+        // 侧栏拖动时 centerCol 的宽度每帧都在变：ResizeObserver 立即 schedule（先前的 500ms 轮询只当兜底，
+        // 所以拖动时分割线像慢半拍）。centerCol 被 React 重建时 read() 里会重新挂。
+        let observedCenter = null
+        let centerObserver = null
+        const ensureCenterObserver = () => {
+          try {
+            if (typeof ResizeObserver !== 'function') return
+            const center = document.querySelector('[class*="_centerCol"]')
+            if (!center || center === observedCenter) return
+            if (centerObserver) { try { centerObserver.disconnect() } catch { /* noop */ } }
+            // 直接 read（不再 rAF 再等一帧）：ResizeObserver 在布局后、绘制前回调，
+            // 当场量并发 IPC，壳下一次绘制就能用上新边界，拖侧栏/缩放才不慢半拍。
+            centerObserver = new ResizeObserver(read)
+            centerObserver.observe(center)
+            observedCenter = center
+          } catch { /* noop */ }
+        }
+        if (typeof MutationObserver === 'function') {
+          try {
+            const observer = new MutationObserver(schedule)
+            // childList 也要看：设置/Modal 是 portal 到 body 的直接子节点，出现/消失必须触发重新采样 modalOpen。
+            observer.observe(document.body, { attributes: true, attributeFilter: ['style', 'class', 'data-ds-dark-theme'], childList: true })
+            observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
+            observer.observe(document.head, { childList: true, subtree: true })
+          } catch { /* noop */ }
+        }
+        try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', schedule) } catch { /* noop */ }
+        // Ctrl+滚轮缩放会改 window.innerWidth（触发 resize）并让页面重排；立刻重新采样。
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('resize', schedule)
+        // 侧栏宽度会被拖动/折叠改变（不改主题属性），用低频轮询兜底；值没变不会重复发。
+        if (typeof setInterval === 'function') setInterval(schedule, 500)
+        schedule()
+        // 加载插件时 AppFrame 还没挂（centerCol 不存在）：临时盯整棵子树，centerCol 一出现就立刻重采，
+        // 不用等 500ms 轮询（否则加载画面切回正常界面那一下顶栏还是白/平面的）。
+        try {
+          if (typeof document.querySelector === 'function' && !document.querySelector('[class*="_centerCol"]') && typeof MutationObserver === 'function') {
+            const waitReady = new MutationObserver(() => {
+              try {
+                if (document.querySelector('[class*="_centerCol"]')) { waitReady.disconnect(); schedule() }
+              } catch { /* noop */ }
+            })
+            waitReady.observe(document.documentElement, { childList: true, subtree: true })
+          }
+        } catch { /* noop */ }
+      } catch { /* noop */ }
+    }
+    if (document.body) { begin(); return }
+    // preload 在文档解析前执行：此时 document.body 还是 null，原实现会直接 return、永远采不到。
+    // 等 DOM 就绪（body 出现）再开始；body 之后的主题切换由 begin() 里的 MutationObserver 接住。
+    if (typeof document.addEventListener === 'function') document.addEventListener('DOMContentLoaded', begin, { once: true })
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('load', begin, { once: true })
+  } catch { /* 失败就退回 browser.css 的静态色 */ }
+}
+installThemeTokenSampler()

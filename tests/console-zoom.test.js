@@ -61,11 +61,12 @@ test('默认缩放：按系统缩放收敛到 100–125%，高 DPI（225%/250%�
   const names = Object.keys(ctx)
   const ev = new Function(...names, src + '\nreturn { systemZoom, defaultWebZoomPct }')(...names.map((k) => ctx[k]))
 
-  // 真函数跑表：默认缩放 = clamp(round(系统缩放 ÷ 1.2), 100, 125)
+  // 真函数跑表：默认缩放 = clamp(round(系统缩放 × 0.8), 100, 125)；锚点 150% → 120%
   for (const [scale, expected] of [
-    [75, 100], [100, 100], [120, 100], // 低缩放全被下限收敛到 100
-    [125, 104], [130, 108], [135, 113], [140, 117], // 中间档按比例
-    [150, 125], [160, 125], [175, 125], [200, 125], // 150% 起被上限收敛到 125
+    [75, 100], [100, 100], [120, 100], [125, 100], // 低缩放全被下限收敛到 100
+    [130, 104], [135, 108], [140, 112], // 中间档按系统缩放 ×0.8 折算
+    [150, 120], // ← 实机 4K@150% 的校准锚点（用户指定：不是 125）
+    [160, 125], [175, 125], [200, 125], // 160% 起被上限收敛到 125
     [225, 125], [250, 125], [300, 125], [500, 125], // ← 修复点：以前 225% 以上会被当成异常读数掉回 100%
   ]) {
     disp.scaleFactor = scale / 100
@@ -91,6 +92,18 @@ test('默认缩放：按系统缩放收敛到 100–125%，高 DPI（225%/250%�
   assert.equal(mac(), 100, 'mac / Linux 不做 DPI 校正')
 })
 
+
+test('状态值原样显示：setFromState 不能再按 5% 档取整（104% 不能显示成 105%）', () => {
+  const app = read('ui-src/app.js')
+  const at = app.indexOf('setFromState(v) {')
+  assert.ok(at > 0, '找不到 setFromState')
+  const block = app.slice(at, app.indexOf('\n    },', at) + 6)
+  assert.doesNotMatch(block, /clamp5/, '状态值不做 5% 档取整：显示值必须与实际 cssZoom / webZoom 一一对应')
+  assert.match(block, /Number\.isFinite/, '仍要挡住非数字状态值')
+  assert.match(block, /value = n/, '状态值原样显示')
+  // 滑块/手动输入仍按 5% 档取整：apply 里保留 clamp5
+  assert.match(app, /const apply = \(v, force\) => \{\n\s+const next = clamp5\(Number\(v\)\)/, '用户拖动/输入仍走 5% 档')
+})
 test('控制台缩放控件可见，且 wwwroot 与源码同步', () => {
   const html = read('ui-src/index.html')
   const app = read('ui-src/app.js')

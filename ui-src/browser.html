@@ -10,20 +10,26 @@
   <div id="tabbar">
     <div id="titleOnly" class="title-only hidden"><span id="titleText" class="title-text">DeepSeek Harness</span></div>
     <div id="tabs"></div>
-    <button id="btnReload" class="bar-btn fix" title="刷新当前页 (F5)">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <polyline points="23 4 23 10 17 10"/>
-        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-      </svg>
-      <span id="btnReloadLabel">刷新</span>
+    <!-- 侧栏收起后：两个动作收成一个按钮；点它才在收起后的侧栏右侧展开 刷新/重启 -->
+    <button id="btnActionsToggle" class="bar-btn actions-toggle hidden" title="刷新 / 重启" aria-label="刷新 / 重启" aria-haspopup="true" aria-expanded="false">
+      <span aria-hidden="true">⋯</span>
     </button>
-    <button id="btnRestart" class="bar-btn restart" title="重启 DSH 服务（停止 → 启动 → 刷新窗口）">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
-        <line x1="12" y1="2" x2="12" y2="12"/>
-      </svg>
-      <span id="btnRestartLabel">重启</span>
-    </button>
+    <div id="quickActions" class="quick-actions">
+      <button id="btnReload" class="bar-btn fix" title="刷新当前页 (F5)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="23 4 23 10 17 10"/>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+        </svg>
+        <span id="btnReloadLabel">刷新</span>
+      </button>
+      <button id="btnRestart" class="bar-btn restart" title="重启 DSH 服务（停止 → 启动 → 刷新窗口）">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+          <line x1="12" y1="2" x2="12" y2="12"/>
+        </svg>
+        <span id="btnRestartLabel">重启</span>
+      </button>
+    </div>
     <button id="btnNew" class="bar-btn" title="新建标签页">＋</button>
     <div class="drag-space"></div>
     <div class="win-group">
@@ -45,16 +51,19 @@
         <span class="console-btn-label">控制台</span>
       </button>
       <button id="btnSplit" class="bar-btn" title="左右分屏 (Ctrl+\)">分屏</button>
-      <button id="btnMin" class="bar-btn win-btn" title="最小化">
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
-      </button>
-      <button id="btnMax" class="bar-btn win-btn" title="最大化">
-        <svg id="iconMax" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.75" y="1.75" width="8.5" height="8.5"/></svg>
-        <svg id="iconRestore" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1" hidden><rect x="1.75" y="3.75" width="6.5" height="6.5"/><path d="M4.25 3.75V1.75h6v6h-2"/></svg>
-      </button>
-      <button id="btnClose" class="bar-btn win-btn close" title="关闭到托盘">
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
-      </button>
+      <!-- 窗口三键保持原来的 Windows/Edge 式：46px 宽、全高、直角、彼此相连、贴右缘；不套 DSH 圆角风格 -->
+      <div id="winControls" class="win-controls">
+        <button id="btnMin" class="bar-btn win-btn" title="最小化">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
+        </button>
+        <button id="btnMax" class="bar-btn win-btn" title="最大化">
+          <svg id="iconMax" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.75" y="1.75" width="8.5" height="8.5"/></svg>
+          <svg id="iconRestore" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1" hidden><rect x="1.75" y="3.75" width="6.5" height="6.5"/><path d="M4.25 3.75V1.75h6v6h-2"/></svg>
+        </button>
+        <button id="btnClose" class="bar-btn win-btn close" title="关闭到托盘">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+        </button>
+      </div>
     </div>
   </div>
   <div id="divider" class="hidden" title="拖动调整分屏比例"></div>
