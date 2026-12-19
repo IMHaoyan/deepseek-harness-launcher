@@ -67,6 +67,7 @@ test('主题 token 清洗：只收白名单里的短 CSS 值，拒绝注入 / �
     layoutReady: true,
     pageBackground: '',
     dark: false,
+    themeKnown: false,
     tokens: {
       '--dsw-specific-sidebar-fill': 'rgb(27, 27, 28)',
       '--dsw-alias-label-primary': 'rgb(249, 250, 251)',
@@ -78,7 +79,9 @@ test('主题 token 清洗：只收白名单里的短 CSS 值，拒绝注入 / �
   assert.equal(sanitizeDshThemeTokens('not json'), null)
   assert.equal(sanitizeDshThemeTokens({ '--dsw-alias-label-primary': 123 }), null)
   assert.deepEqual(sanitizeDshThemeTokens(JSON.stringify({ '--dsw-alias-label-primary': 'rgb(1,2,3)' })),
-    { sidebarWidth: 0, sidebarBorderWidth: 0, sidebarCollapsed: false, modalOpen: false, layoutReady: true, pageBackground: '', dark: false, tokens: { '--dsw-alias-label-primary': 'rgb(1,2,3)' } }, '旧的纯 token JSON 也要接受')
+    { sidebarWidth: 0, sidebarBorderWidth: 0, sidebarCollapsed: false, modalOpen: false, layoutReady: true, pageBackground: '', dark: false, themeKnown: false, tokens: { '--dsw-alias-label-primary': 'rgb(1,2,3)' } }, '旧的纯 token JSON 也要接受')
+  assert.equal(sanitizeDshThemeTokens({ sidebarWidth: 280, dark: true, themeKnown: true }).themeKnown, true, 'themeKnown 只在显式 true 时透传')
+  assert.equal(sanitizeDshThemeTokens({ sidebarWidth: 280, themeKnown: 'yes' }).themeKnown, false, '非布尔 themeKnown 不算')
   assert.equal(sanitizeDshThemeTokens({ sidebarWidth: 999999 }).sidebarWidth, 4000, 'sidebarWidth 要有上限')
   assert.equal(sanitizeDshThemeTokens({ sidebarWidth: 280.25, sidebarBorderWidth: 0.5 }).sidebarBorderWidth, 0.5, 'border 宽度要保留小数')
   assert.equal(sanitizeDshThemeTokens({ sidebarWidth: 280, sidebarCollapsed: true }).sidebarCollapsed, true, 'collapsed 是布尔')
@@ -90,6 +93,7 @@ function loadApply() {
   assert.ok(start > 0, '找不到 DSH_THEME_VAR_MAP')
   const props = new Map()
   const classes = new Set()
+  const attrs = new Map()
   let receive = null
   const windowStub = { browserBridge: { onThemeTokens: (cb) => { receive = cb } } }
   const documentStub = {
@@ -98,6 +102,7 @@ function loadApply() {
         setProperty: (name, value) => { props.set(name, value) },
         removeProperty: (name) => { props.delete(name) },
       },
+      setAttribute: (name, value) => { attrs.set(name, value) },
       classList: {
         add: (name) => { classes.add(name) },
         remove: (name) => { classes.delete(name) },
@@ -107,11 +112,11 @@ function loadApply() {
   }
   new Function('window', 'document', shellJs.slice(start))(windowStub, documentStub)
   assert.equal(typeof receive, 'function', '窗口壳要订阅 onThemeTokens')
-  return { props, classes, receive }
+  return { props, classes, attrs, receive }
 }
 
 test('窗口壳应用主题 payload：暗色主区/侧栏色分开、侧栏边界与分割线；丢 token 时回退默认', () => {
-  const { props, classes, receive } = loadApply()
+  const { props, classes, attrs, receive } = loadApply()
   receive(JSON.stringify({
     sidebarWidth: 280,
     sidebarBorderWidth: 0.6,
@@ -142,6 +147,9 @@ test('窗口壳应用主题 payload：暗色主区/侧栏色分开、侧栏边�
   assert.equal(props.get('--dshl-sidebar-border-width'), undefined, '没有 border 宽度要撤掉覆盖')
   assert.ok(!classes.has('dshl-sidebar-measured'))
   assert.equal(props.get('--text-primary'), 'rgb(1, 2, 3)')
+  receive(JSON.stringify({ sidebarWidth: 0, tokens: {}, layoutReady: false, pageBackground: 'rgb(53, 53, 54)', theme: 'dark' }))
+  assert.equal(attrs.get('data-dshl-theme'), 'dark', '说明页无 token 时 payload.theme 也要切换静态兜底配色')
+  assert.equal(props.get('--bg'), undefined)
 })
 
 function samplerHarness(protocol = 'http:', initialSidebarWidth = 280, opts = {}) {
@@ -168,7 +176,7 @@ function samplerHarness(protocol = 'http:', initialSidebarWidth = 280, opts = {}
           : sel.includes('data-sidebar-collapsed') ? (sidebarCollapsed ? {} : null) : null,
     },
     getComputedStyle: () => ({ getPropertyValue: (name) => values[name] || '', borderRightWidth: '0.5px' }),
-    location: { protocol },
+    location: { protocol, pathname: opts.pathname },
     MutationObserver: FakeMutationObserver,
     ResizeObserver: FakeResizeObserver,
     matchMedia: () => ({ addEventListener: () => {}, matches: opts.matchMediaDark === true }),
@@ -242,7 +250,7 @@ test('采样器不能假设 preload 时 body 已存在：等 DOMContentLoaded �
 })
 
 test('sidebarWidth 要按 webZoom 换算成窗口壳 CSS px（截图里 280×120% = 336）', () => {
-  const start = main.indexOf('function dshThemeTokensForShell(cleaned) {')
+  const start = main.indexOf('function dshThemeTokensForShell(cleaned, theme) {')
   const end = main.indexOf('\n}', start) + 2
   assert.ok(start > 0 && end > start, '找不到 dshThemeTokensForShell')
   const fn = new Function('Config', main.slice(start, end) + '\nreturn dshThemeTokensForShell')
@@ -356,7 +364,7 @@ test('主进程接受说明页/控制台的采样通道（sender 校验），并
   assert.match(main, /function isConsolePageSender\(event\)/, '控制台发送方校验')
   assert.match(main, /view\.webContents !== wc/, '只认控制台那个 webContents')
   assert.match(main, /ipcMain\.on\('dshl:console-theme'/, '控制台主题独立通道')
-  assert.match(main, /function consoleThemeTokensForShell\(cleaned\)/, '控制台宽度已含 CSS zoom，不再乘 webZoom')
+  assert.match(main, /function consoleThemeTokensForShell\(cleaned, theme\)/, '控制台宽度已含 CSS zoom，不再乘 webZoom')
   assert.match(main, /if \(consoleIsOpen\(\)\) return\n  sendThemeTokensToShell\(lastDshThemeTokensJson\)/, '控制台可见时 DSH 采样只记账不覆盖顶栏')
   assert.match(main, /function pushConsoleThemeToShell\(\)[\s\S]{0,200}?if \(!consoleIsOpen\(\)\) return/, '控制台隐藏时不覆盖顶栏')
   assert.match(main, /consoleSurfaceHandle\.show\(page \|\| ''\)[\s\S]{0,200}?pushConsoleThemeToShell\(\)/, 'showConsole 切到控制台主题')
@@ -445,7 +453,7 @@ test('标题栏高度与控件随当前页面缩放同步：DSH 用 webZoom、�
   assert.match(main, /case 'resetZoom':[\s\S]{0,200}?webLayout\(\)/, '控制台恢复默认缩放后要重排')
   assert.match(main, /case 'resetWebZoom':[\s\S]{0,600}?webLayout\(\)/, '对话界面恢复默认缩放后要重排')
   assert.match(shellJs, /function applyTitlebarScale\(s\) \{[\s\S]{0,500}?consoleOpen[\s\S]{0,200}?cssZoom \?\? s\.zoom[\s\S]{0,120}?s\.webZoom/, '壳侧按 state 里的当前可见侧缩放写 --dshl-ui-scale')
-  assert.match(shellJs, /applyTitlebarScale\(s\)[\s\S]{0,100}?body\.classList\.add\('ready'\)/, '状态推送到达时同步缩放')
+  assert.match(shellJs, /applyTitlebarScale\(s\)[\s\S]{0,400}?body\.classList\.add\('ready'\)/, '状态推送到达时同步缩放')
   assert.match(main, /consoleOpen: consoleIsOpen\(\),[\s\S]{0,200}?zoom: Config\.consoleZoom,[\s\S]{0,80}?webZoom: Config\.webZoom,/, '窗口壳状态推送要带 consoleOpen / 缩放字段（否则壳拿不到比例）')
   assert.match(shellCss, /--dshl-ui-scale: 1;/)
   assert.match(shellCss, /--dshl-bar-h: calc\(40px \* var\(--dshl-ui-scale\)\)/, '40px × 缩放（120% → 48px）')
@@ -485,8 +493,10 @@ test('设置页「标题栏颜色」：跟随 DSH（默认）/ 亮色 / 暗色 �
   assert.doesNotMatch(main, /case 'setTheme'/, '删掉旧 setTheme 命令')
   assert.match(main, /case 'setTitlebarColor':[\s\S]{0,400}?Config\.titlebarColor = value[\s\S]{0,80}?saveConfig\(\)/, 'setTitlebarColor 只改 Config.titlebarColor 并持久化')
   assert.match(main, /titlebarColor: Config\.titlebarColor \|\| 'dsh',/, 'stateJson 下发 titlebarColor')
-  assert.match(main, /titlebarColor: Config\.titlebarColor \|\| 'dsh',[\s\S]{0,80}?launcherVersion/, 'webPushState 也下发 titlebarColor')
-  assert.match(main, /function dshResolvedTheme\(\) \{[\s\S]{0,200}?lastDshThemeRaw\.dark === true \? 'dark' : 'light'/, '控制台明暗跟随 DSH 采样解析结果')
+  assert.match(main, /titlebarColor: Config\.titlebarColor \|\| 'dsh',[\s\S]{0,300}?launcherVersion/, 'webPushState 也下发 titlebarColor')
+  assert.match(main, /function dshResolvedTheme\(\) \{[\s\S]{0,400}?Config\.lastDshTheme === 'light' \|\| Config\.lastDshTheme === 'dark'\) return Config\.lastDshTheme/, '明暗跟随最近一次记住的 DSH 采样结果（跨重启）')
+  assert.match(main, /if \(cleaned\.themeKnown\) \{[\s\S]{0,200}?Config\.lastDshTheme = scheme[\s\S]{0,60}?saveConfig\(\)/, '只有已知主题的页面才更新并持久化 lastDshTheme')
+  assert.match(main, /if \(cfg\.lastDshTheme === 'light' \|\| cfg\.lastDshTheme === 'dark'\) Config\.lastDshTheme = cfg\.lastDshTheme/, '读取合法 lastDshTheme')
   assert.match(main, /theme: dshResolvedTheme\(\),/, '控制台 state.theme 改为 DSH 解析结果')
   assert.match(main, /if \(consoleIsOpen\(\) && \(dshResolvedTheme\(\) !== prevTheme \|\| consoleNavWidthPx\(\) !== prevNavWidth\)\) broadcastState\(\)/, '控制台可见时 DSH 主题/侧栏宽度变化才推完整状态（拖动侧栏不做每帧全量广播）')
   assert.match(main, /Config\.titlebarColor = 'dsh'/, '恢复默认设置时标题栏颜色回跟随 DSH')
@@ -529,4 +539,57 @@ test('控制台侧栏宽度与 DSH 界面侧栏同宽：页面 CSS px × webZoom
   assert.match(appJs, /matchMedia\('\(max-width: 960px\)'\)\.matches/, '窄窗口不写内联变量，保留 CSS 的 72px 图标栏响应式规则')
   assert.match(appJs, /applyConsoleNavWidthSync\(navWidth\)/, 'render 里按 state.consoleNavWidth 更新')
   assert.match(read('ui-src/console.css'), /--console-nav-w: 280px;/, '默认兜底仍是 280px')
+})
+
+test('说明页（DSH 未启动/启动失败）明暗同步：loadingUrl 带 ?theme，loading.js 写主题标记，CSS 按标记选色', () => {
+  assert.match(main, /const loadingTheme = dshResolvedTheme\(\)\n\s+if \(loadingTheme === 'light' \|\| loadingTheme === 'dark'\) q \+= '&theme=' \+ loadingTheme/, 'loadingUrl 要按记住的 DSH 明暗附带 theme 参数')
+  const loadingJs = read('ui-src/loading.js')
+  const loadingHtml = read('ui-src/loading.html')
+  assert.match(loadingJs, /const themeParam = q\.get\('theme'\)/)
+  assert.match(loadingJs, /document\.documentElement\.setAttribute\('data-ds-theme-source', themeParam\)/, '说明页把 ?theme 写成 DSH 主题标记（采样器据此认定主题已知）')
+  assert.match(loadingHtml, /html\[data-ds-theme-source="dark"\] body \{ background: #353536; color: #F9FAFB; \}/, '显式暗色不依赖系统配色')
+  assert.match(loadingHtml, /@media \(prefers-color-scheme: dark\) \{\s*html:not\(\[data-ds-theme-source\]\) body/, '只有没有 theme 参数时才退回 prefers-color-scheme')
+  const builtHtml = read('wwwroot/loading.html')
+  assert.ok(builtHtml.includes('html[data-ds-theme-source="dark"]'), 'wwwroot/loading.html 未同步：请执行 npm run build:assets')
+})
+
+test('说明页声明主题后采样器上报 themeKnown；无主题标记的页面仍退回系统配色', () => {
+  const dark = samplerHarness('file:', 0, {
+    pathname: '/C:/Users/gonghaoyan/Desktop/dshl/wwwroot/loading.html',
+    documentElement: { dataset: { dsThemeSource: 'dark' } },
+    matchMediaDark: false,
+  })
+  assert.equal(dark.sent.length, 1)
+  const dp = JSON.parse(dark.sent[0].json)
+  assert.equal(dp.dark, true, '说明页声明的暗色优先于系统浅色')
+  assert.equal(dp.themeKnown, true, '声明了 data-ds-theme-source → 主题已知')
+  assert.equal(dp.layoutReady, false)
+  const light = samplerHarness('file:', 0, {
+    pathname: '/C:/Users/gonghaoyan/Desktop/dshl/wwwroot/loading.html',
+    documentElement: { dataset: { dsThemeSource: 'light' } },
+    matchMediaDark: true,
+  })
+  const lp = JSON.parse(light.sent[0].json)
+  assert.equal(lp.dark, false, '说明页声明的亮色不被系统深色覆盖')
+  assert.equal(lp.themeKnown, true)
+  const noParam = samplerHarness('file:', 0, {
+    pathname: '/C:/Users/gonghaoyan/Desktop/dshl/wwwroot/loading.html',
+    matchMediaDark: true,
+  })
+  const np = JSON.parse(noParam.sent[0].json)
+  assert.equal(np.dark, true, '没有 theme 参数的说明页才退回 prefers-color-scheme')
+  assert.equal(np.themeKnown, false, '没声明主题标记不能覆盖已记住的 DSH 明暗')
+  assert.match(preload, /attributeFilter: \['style', 'class', 'data-ds-theme-source'\]/, '主题标记变化要触发重采')
+})
+
+test('壳在 ready 前按 state.theme/themeTokens 着色；静态兜底跟 DSH 明暗而非系统配色', () => {
+  assert.match(main, /theme: dshResolvedTheme\(\),\n\s+themeTokens: consoleIsOpen\(\) \? lastConsoleThemeTokensJson : lastDshThemeTokensJson,/, 'webPushState 与明暗同包下发当前可见侧 token')
+  assert.match(main, /theme: theme === 'light' \|\| theme === 'dark' \? theme : '',/, 'token payload 带上同一刻解析的明暗')
+  assert.match(main, /lastDshThemeTokensJson = dshThemeTokensForShell\(lastDshThemeRaw, dshResolvedTheme\(\)\)/, '推 DSH token 时带当前明暗')
+  assert.match(shellJs, /function applyThemeScheme\(theme\) \{[\s\S]{0,200}?setAttribute\('data-dshl-theme', theme\)/, '壳侧写 data-dshl-theme')
+  assert.match(shellJs, /applyThemeScheme\(s && s\.theme\);\s*\/\/[^\n]*\n?\s*if \(s && s\.themeTokens\) applyDshThemeTokens\(s\.themeTokens\);/, 'onState 在 ready 前应用明暗与同包 token')
+  assert.match(shellCss, /html\[data-dshl-theme="dark"\] \{[\s\S]{0,400}?--bg: #353536;/, '显式暗色静态兜底')
+  assert.match(shellCss, /@media \(prefers-color-scheme: dark\) \{\s*html:not\(\[data-dshl-theme\]\) \{/, '没有明暗状态时才退回系统配色')
+  const builtCss = read('wwwroot/browser.css')
+  assert.ok(builtCss.includes('html[data-dshl-theme="dark"]'), 'wwwroot/browser.css 未同步：请执行 npm run build:assets')
 })

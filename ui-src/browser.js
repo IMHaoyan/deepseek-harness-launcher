@@ -287,11 +287,22 @@ if (window.browserBridge && typeof window.browserBridge.onPageFocused === 'funct
   window.browserBridge.onPageFocused(() => { if (actionsExpanded) setActionsExpanded(false); });
 }
 
+// 标题栏跟随 DSH 时先按主进程解析出的明暗选静态兜底色（html[data-dshl-theme]），
+// 避免 state 与 token 两条消息之间/说明页无 token 时落到系统 prefers-color-scheme。
+function applyThemeScheme(theme) {
+  try {
+    if (theme === 'light' || theme === 'dark') document.documentElement.setAttribute('data-dshl-theme', theme);
+  } catch { /* noop */ }
+}
+
 // ---------- 初始化 ----------
 window.browserBridge.onState((s) => {
   state = s;
   applyTitlebarScale(s);
   applyTitlebarColor(s);
+  applyThemeScheme(s && s.theme);
+  // state 同包带的当前可见侧主题 token 在 ready 前就应用，避免闪一帧静态兜底色。
+  if (s && s.themeTokens) applyDshThemeTokens(s.themeTokens);
   document.body.classList.add('ready');
   render();
 });
@@ -325,6 +336,10 @@ function applyDshThemeTokens(json) {
       const value = tokens[tokenName];
       if (typeof value === 'string' && value) rootStyle.setProperty(shellVar, value);
       else rootStyle.removeProperty(shellVar);
+    }
+    // payload 若是同一刻解析的明暗，连带切换静态兜底配色（无 token 的说明页尤其依赖它）。
+    if (payload.theme === 'light' || payload.theme === 'dark') {
+      document.documentElement.setAttribute('data-dshl-theme', payload.theme);
     }
     // 侧栏边界（官方 centerCol 的 left）：顶栏从这里切开，左=侧栏底色、右=主区底色，并补上侧栏分割线。
     const width = Number(payload.sidebarWidth);

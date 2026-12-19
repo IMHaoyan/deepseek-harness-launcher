@@ -3,6 +3,11 @@
 const q = new URLSearchParams(location.search)
 const reason = q.get('reason') || 'start'
 const pane = q.get('pane') || ''
+// 说明页的明暗由主进程按最近一次 DSH 主题经 ?theme=light|dark 传入（loadingUrl）：
+// 写到 html[data-ds-theme-source]，页面 CSS 按它选色，preload 采样器也据此认定这是已知主题
+// （而不是退回 prefers-color-scheme —— 否则 Windows 深色 + DSH 浅色时说明页/标题栏会和 DSH 底色脱节）。
+const themeParam = q.get('theme')
+if (themeParam === 'light' || themeParam === 'dark') document.documentElement.setAttribute('data-ds-theme-source', themeParam)
 
 // 恢复界面：主进程按失败分类给出的「一个状态一个动作」（判定在 recovery-plan.js，取证在 main.js）。
 // 参数不存在时保持本页原有行为，一个字都不变 —— 这条是回归安全的底线。

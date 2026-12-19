@@ -87,8 +87,28 @@ html[data-dshl-titlebar-color="dark"] #tabbar::before {
   display: none !important;
 }
 
+/* 跟随 DSH 时静态兜底色按最近一次解析出的 DSH 明暗，不跟系统 prefers-color-scheme：
+   状态由主进程 state.theme/token payload.theme 写到 html[data-dshl-theme]（在 ready 前就生效）；
+   还没收到 state 时才退回系统配色。这样「Windows 深色 + DSH 浅色」不会闪一帧深色壳。 */
+html[data-dshl-theme="dark"] {
+  --bg: #353536;
+  --bg-main: #151517;
+  --sidebar-divider: rgba(255, 255, 255, 0.16);
+  --dshl-mask-color: rgba(0, 0, 0, 0.5);
+  --card: #2B2B2C;
+  --border: rgba(255, 255, 255, 0.12);
+  --border-soft: rgba(255, 255, 255, 0.06);
+  --text-primary: #F9FAFB;
+  --text-secondary: #D3D5D6;
+  --brand: #5686FE;
+  --brand-hover: #679EFE;
+  --ghost-hover: rgba(255, 255, 255, 0.08);
+  --ghost-active: rgba(255, 255, 255, 0.14);
+  --danger: #FF9C94;
+  --danger-soft: rgba(255, 108, 96, 0.18);
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  html:not([data-dshl-theme]) {
     --bg: #353536;
     --bg-main: #151517;
     --sidebar-divider: rgba(255, 255, 255, 0.16);

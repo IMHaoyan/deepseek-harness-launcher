@@ -12,16 +12,27 @@
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
       color: #0F1115;
     }
+    /* 明暗由主进程按最近一次 DSH 主题经 ?theme=light|dark 传入，loading.js 写到 html[data-ds-theme-source]；
+       没有参数（直接打开本页）时才退回 prefers-color-scheme。 */
+    html[data-ds-theme-source="dark"] body { background: #353536; color: #F9FAFB; }
+    html[data-ds-theme-source="dark"] .card { background: #2B2B2C !important; border-color: rgba(255, 255, 255, 0.12) !important; }
+    html[data-ds-theme-source="dark"] .sub { color: #D3D5D6 !important; }
+    html[data-ds-theme-source="dark"] .step { color: #B9BCBE !important; }
+    html[data-ds-theme-source="dark"] .phase { color: #9AA0A6 !important; }
+    html[data-ds-theme-source="dark"] .hint { color: #B9BCBE !important; }
+    html[data-ds-theme-source="dark"] .bar .fill { background: #4D8DFF !important; }
+    html[data-ds-theme-source="dark"] #btnReload { background: rgba(255,255,255,0.92) !important; color: #1A1C1E !important; }
+    html[data-ds-theme-source="dark"] #btnSecondary { border-color: rgba(255, 255, 255, 0.3); }
     @media (prefers-color-scheme: dark) {
-      body { background: #353536; color: #F9FAFB; }
-      .card { background: #2B2B2C !important; border-color: rgba(255, 255, 255, 0.12) !important; }
-      .sub { color: #D3D5D6 !important; }
-      .step { color: #B9BCBE !important; }
-      .phase { color: #9AA0A6 !important; }
-      .hint { color: #B9BCBE !important; }
-      .bar .fill { background: #4D8DFF !important; }
-      #btnReload { background: rgba(255,255,255,0.92) !important; color: #1A1C1E !important; }
-      #btnSecondary { border-color: rgba(255, 255, 255, 0.3); }
+      html:not([data-ds-theme-source]) body { background: #353536; color: #F9FAFB; }
+      html:not([data-ds-theme-source]) .card { background: #2B2B2C !important; border-color: rgba(255, 255, 255, 0.12) !important; }
+      html:not([data-ds-theme-source]) .sub { color: #D3D5D6 !important; }
+      html:not([data-ds-theme-source]) .step { color: #B9BCBE !important; }
+      html:not([data-ds-theme-source]) .phase { color: #9AA0A6 !important; }
+      html:not([data-ds-theme-source]) .hint { color: #B9BCBE !important; }
+      html:not([data-ds-theme-source]) .bar .fill { background: #4D8DFF !important; }
+      html:not([data-ds-theme-source]) #btnReload { background: rgba(255,255,255,0.92) !important; color: #1A1C1E !important; }
+      html:not([data-ds-theme-source]) #btnSecondary { border-color: rgba(255, 255, 255, 0.3); }
     }
     .card {
       background: #FFFFFF;

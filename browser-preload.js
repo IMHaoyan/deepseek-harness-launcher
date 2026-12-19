@@ -519,13 +519,20 @@ function installThemeTokenSampler() {
             // 这时不能继续用旧的 split（侧栏色 + 分割线）——要让窗口壳知道「现在没有侧栏布局」并铺页面当前底色。
             const layoutReady = sidebarWidth > 0
             const pageBackground = String(style.backgroundColor || '').trim()
-            // DSH 解析后的明暗：DSH 会写 html[data-ds-theme-source] 与 body[data-ds-dark-theme]；
-            // 说明页等没有 DSH 标记的页面退回 prefers-color-scheme（此时跟随系统/原生主题）。
+            // DSH 解析后的明暗：DSH 会写 html[data-ds-theme-source] 与 body[data-ds-dark-theme]。
+            // light/dark 直接按 source 判（说明页也可以把自己的 ?theme 声明写回 source），system 看 body 属性；
+            // 没有 DSH 标记的页面退回 prefers-color-scheme。themeKnown 表示这个页面真的知道 DSH 的主题，
+            // 只有它能更新主进程记住的「最近一次 DSH 明暗」。
             let dark = false
+            let themeKnown = false
             try {
               const source = document.documentElement && document.documentElement.dataset
                 ? document.documentElement.dataset.dsThemeSource : ''
-              if (source === 'light' || source === 'dark' || source === 'system') {
+              if (source === 'light' || source === 'dark') {
+                themeKnown = true
+                dark = source === 'dark'
+              } else if (source === 'system') {
+                themeKnown = true
                 dark = !!(document.body && typeof document.body.hasAttribute === 'function' && document.body.hasAttribute('data-ds-dark-theme'))
               } else if (typeof matchMedia === 'function') {
                 const mq = matchMedia('(prefers-color-scheme: dark)')
@@ -533,7 +540,7 @@ function installThemeTokenSampler() {
               }
             } catch { /* noop */ }
             if (!Object.keys(tokens).length && !layoutReady && !pageBackground) return
-            const json = JSON.stringify({ tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark })
+            const json = JSON.stringify({ tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark, themeKnown })
             if (json === last) return
             last = json
             ipcRenderer.send('dshl:theme-tokens', json)
@@ -567,7 +574,7 @@ function installThemeTokenSampler() {
             const observer = new MutationObserver(schedule)
             // childList 也要看：设置/Modal 是 portal 到 body 的直接子节点，出现/消失必须触发重新采样 modalOpen。
             observer.observe(document.body, { attributes: true, attributeFilter: ['style', 'class', 'data-ds-dark-theme'], childList: true })
-            observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
+            observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-ds-theme-source'] })
             observer.observe(document.head, { childList: true, subtree: true })
           } catch { /* noop */ }
         }

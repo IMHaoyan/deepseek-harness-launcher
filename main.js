@@ -139,7 +139,7 @@ const OFFLINE_HTML = path.join(WWWROOT, 'offline.html')
 // ---------- 配置 ----------
 let consoleSurfaceHandle = null
 let updateWindowHandle = null
-const Config = { consoleZoom: 100, webZoom: 100, titlebarColor: 'dsh', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
+const Config = { consoleZoom: 100, webZoom: 100, titlebarColor: 'dsh', lastDshTheme: '', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
 // 默认接收端在配置对象之外赋值：Config 这一行会被测试按源码片段求值，不能引用外部常量。
 Config.usageStatsUrl = USAGE_STATS_URL
 let firstRun = false
@@ -605,6 +605,8 @@ function applyConfigJson(cfg) {
   // 标题栏颜色：dsh（跟随 DSH，默认）/ light / dark。旧字段 theme 不再读取——它当年是控制台主题，语义已变，
   // 继续沿用会让老配置（旧默认 light）把用户卡在"亮色"上而不是新的默认"跟随 DSH"。
   if (cfg.titlebarColor === 'dsh' || cfg.titlebarColor === 'light' || cfg.titlebarColor === 'dark') Config.titlebarColor = cfg.titlebarColor
+  // 最近一次从 DSH 页面采到的明暗：DSH 页面重载/加载说明页时继续沿用它，不退回系统配色。
+  if (cfg.lastDshTheme === 'light' || cfg.lastDshTheme === 'dark') Config.lastDshTheme = cfg.lastDshTheme
   if (typeof cfg.notify === 'boolean') Config.notify = cfg.notify
   if (typeof cfg.autoRestart === 'boolean') Config.autoRestart = cfg.autoRestart
   // 控制台 CSS 缩放：用户显式设置才覆盖；未设置时与对话界面共用系统推导默认值。
@@ -7445,6 +7447,10 @@ function webPushState() {
     webZoom: Config.webZoom,
     // 标题栏颜色：dsh=跟随当前可见页面的主题 token / light / dark=强制用 DSHL 自带亮暗配色
     titlebarColor: Config.titlebarColor || 'dsh',
+    // 当前明暗 + 当前可见侧主题 token 与 state 同包送达：壳在 ready 之前就应用，
+    // 避免 state/token 两条消息之间闪一帧静态兜底色。
+    theme: dshResolvedTheme(),
+    themeTokens: consoleIsOpen() ? lastConsoleThemeTokensJson : lastDshThemeTokensJson,
     launcherVersion: app.getVersion(),
     service: servicePhase(),
     // DSH 独立窗口的「处理插件冲突」按钮：与控制台主页面同一个状态源
@@ -7616,6 +7622,9 @@ function loadingUrl(reason, tabId, extra) {
   if (extra && extra.detail) q += '&detail=' + encodeURIComponent(String(extra.detail).slice(0, 500))
   if (extra && extra.suggest) q += '&suggest=' + encodeURIComponent(String(extra.suggest))
   if (extra && extra.tried) q += '&tried=1'
+  // 说明页也按最近记住的 DSH 明暗着色，不退回系统 prefers-color-scheme（否则暗色系统会闪深色）。
+  const loadingTheme = dshResolvedTheme()
+  if (loadingTheme === 'light' || loadingTheme === 'dark') q += '&theme=' + loadingTheme
   // 恢复界面：标题/副文案/主次动作整包交给说明页，避免"文案在主进程、按钮在页面"两处各写一半。
   // 长度上限是**失败**时也必须有界：detail 里可能是一整行插件树报错。
   if (extra && extra.plan && extra.plan.reason) q += '&plan=' + encodeURIComponent(JSON.stringify(extra.plan).slice(0, 1500))
@@ -8972,11 +8981,13 @@ let lastConsoleThemeRaw = null
 // 最近一次展开状态的 DSH 侧栏宽度（DSH 页面 CSS px）：控制台左栏用它换算成同宽，折叠态/加载页不覆盖。
 let lastDshSidebarWidthCss = 280
 
-// DSHL 控制台（index.html）自身的明暗：永远跟随 DSH 最近一次采样解析出的深/浅色；
-// DSH 还没采样过、或当前只有说明页且拿不到时返回 system（控制台 CSS 会走 prefers-color-scheme）。
+// DSHL 控制台（index.html）、说明页与标题栏静态兜底共用的明暗：永远跟随最近一次 DSH 页面采到的
+// 深/浅色（跨重启由 Config.lastDshTheme 记住）；DSH 还没采样过时按浅色兜底，不回落系统配色。
 function dshResolvedTheme() {
-  if (!lastDshThemeRaw) return 'system'
-  return lastDshThemeRaw.dark === true ? 'dark' : 'light'
+  if (Config.lastDshTheme === 'light' || Config.lastDshTheme === 'dark') return Config.lastDshTheme
+  // 还不知道 DSH 主题（首次启动/升级后的第一次）：用浅色静态兜底，绝不能回落到 prefers-color-scheme ——
+  // 那正是「Windows 深色 + DSH 浅色」时启动控制台默认变深色的来源。
+  return 'light'
 }
 
 // 控制台左侧导航宽度与 DSH 界面侧栏在屏幕上同宽：DSH 侧栏宽是页面 CSS px，乘 webZoom 得到壳上 DIP，
@@ -9019,13 +9030,16 @@ function sanitizeDshThemeTokens(payload) {
   const pageBackground = pb && pb.length <= 160 && !/[;{}<>]/u.test(pb) ? pb : ''
   // DSH 解析出的明暗（body[data-ds-dark-theme]）；DSHL 控制台页面跟随它，不再有独立的主题设置。
   const dark = raw.dark === true
+  // 只有带 DSH 主题标记（html[data-ds-theme-source]）的页面才能决定「最近一次 DSH 明暗」：
+  // DSH 页面会写这个标记；说明页只有主进程传了 ?theme 并声明后才算，没有参数的不算。
+  const themeKnown = raw.themeKnown === true
   // loading 状态即使没有 token/宽度也要发给壳：它要撤掉旧的侧栏切分、铺页面底色。
   if (!Object.keys(tokens).length && !sidebarWidth && layoutReady) return null
-  return { tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark }
+  return { tokens, sidebarWidth, sidebarBorderWidth, sidebarCollapsed, modalOpen, layoutReady, pageBackground, dark, themeKnown }
 }
 
 /** 把官方页面里量到的 CSS px 宽度换算成窗口壳的 CSS px：DSH 页面有 webZoom（zoomFactor）放大。 */
-function dshThemeTokensForShell(cleaned) {
+function dshThemeTokensForShell(cleaned, theme) {
   const zoom = Number.isFinite(Config.webZoom) && Config.webZoom > 0 ? Config.webZoom : 100
   const scale = (value) => Math.round((Number(value) || 0) * zoom / 100 * 100) / 100
   return JSON.stringify({
@@ -9037,11 +9051,13 @@ function dshThemeTokensForShell(cleaned) {
     layoutReady: cleaned.layoutReady !== false,
     pageBackground: cleaned.pageBackground || '',
     webZoom: zoom,
+    // 解析后的明暗随 token 同包送达：说明页没有 token 时壳仍能选对静态兜底色。
+    theme: theme === 'light' || theme === 'dark' ? theme : '',
   })
 }
 // 控制台页面用 CSS zoom（不是 zoomFactor）：getBoundingClientRect 量到的宽度/边框已含缩放，
 // 主进程不能再乘 Config.webZoom，只原样转发（webZoom 填 100，壳里按 webZoom 缩放的变量对控制台不生效）。
-function consoleThemeTokensForShell(cleaned) {
+function consoleThemeTokensForShell(cleaned, theme) {
   return JSON.stringify({
     tokens: cleaned.tokens,
     sidebarWidth: cleaned.sidebarWidth,
@@ -9051,6 +9067,7 @@ function consoleThemeTokensForShell(cleaned) {
     layoutReady: true,
     pageBackground: cleaned.pageBackground || '',
     webZoom: 100,
+    theme: theme === 'light' || theme === 'dark' ? theme : '',
   })
 }
 function sendThemeTokensToShell(json) {
@@ -9061,14 +9078,14 @@ function sendThemeTokensToShell(json) {
 }
 function pushDshThemeTokensToShell() {
   if (!lastDshThemeRaw) return
-  lastDshThemeTokensJson = dshThemeTokensForShell(lastDshThemeRaw)
+  lastDshThemeTokensJson = dshThemeTokensForShell(lastDshThemeRaw, dshResolvedTheme())
   // 控制台可见时顶栏跟随控制台主题；DSH 页面的最新采样只记账，切回 DSH（hideConsole）时再补发。
   if (consoleIsOpen()) return
   sendThemeTokensToShell(lastDshThemeTokensJson)
 }
 function pushConsoleThemeToShell() {
   if (!lastConsoleThemeRaw) return
-  lastConsoleThemeTokensJson = consoleThemeTokensForShell(lastConsoleThemeRaw)
+  lastConsoleThemeTokensJson = consoleThemeTokensForShell(lastConsoleThemeRaw, dshResolvedTheme())
   if (!consoleIsOpen()) return
   sendThemeTokensToShell(lastConsoleThemeTokensJson)
 }
@@ -9223,12 +9240,25 @@ function registerIpc() {
       if (!cleaned) return
       const prevTheme = dshResolvedTheme()
       const prevNavWidth = consoleNavWidthPx()
+      // 页面刚 reload、主题 CSS 还没挂上时采样到的 tokens 为空：沿用上一份有效调色板，
+      // 否则顶栏会在官方主题回来之前退回静态色（Windows 深色 + DSH 浅色时会闪成「白底白字」）。
+      if (!Object.keys(cleaned.tokens).length && lastDshThemeRaw && Object.keys(lastDshThemeRaw.tokens).length) {
+        cleaned.tokens = lastDshThemeRaw.tokens
+      }
       lastDshThemeRaw = cleaned
+      if (cleaned.themeKnown) {
+        const scheme = cleaned.dark ? 'dark' : 'light'
+        if (Config.lastDshTheme !== scheme) {
+          Config.lastDshTheme = scheme
+          saveConfig()
+        }
+      }
       // 只记展开态、已就绪页面的侧栏宽度（折叠态 56 / 加载页 0 不算），控制台左栏跟随它
       if (cleaned.layoutReady && !cleaned.sidebarCollapsed && cleaned.sidebarWidth > 0) {
         lastDshSidebarWidthCss = cleaned.sidebarWidth
       }
       pushDshThemeTokensToShell()
+      if (dshResolvedTheme() !== prevTheme) webPushState()
       // 控制台页面跟随 DSH 明暗/侧栏宽度：只有控制台可见时才推完整 state（拖动 DSH 侧栏每帧都会变化，
       // 隐藏时别触发全量 stateJson/插件清单重建；下次打开控制台 showConsole 会广播最新状态）。
       if (consoleIsOpen() && (dshResolvedTheme() !== prevTheme || consoleNavWidthPx() !== prevNavWidth)) broadcastState()
