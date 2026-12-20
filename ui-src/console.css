@@ -1,6 +1,6 @@
 /* DSHL 控制台宽屏布局：基础组件仍在 styles.css，这里只负责单窗口内的侧栏与响应式排布。
    视觉方向对齐 DSH Web：左侧浅灰侧栏 + 右侧纯白画布；卡片用 1px 发丝线 + 大圆角，
-   选中态用中性近黑胶囊，品牌蓝只留给主操作与焦点环。 */
+   主操作与选中态胶囊用品牌蓝，侧栏选中项用中性灰胶囊 + 品牌色文字。 */
 :root {
   --console-nav-w: 280px;
   --console-content-max: 1120px;
@@ -218,16 +218,25 @@ body.console-surface {
   letter-spacing: 0;
 }
 
-/* 一级页面切换由左侧导航负责，各页不再需要「← 返回」；这里只兜底旧标记。 */
-#pageGeneral > .header { display: none; }
-
-/* 页头副标题（概览显示产品名，其余页面可留空） */
-.page-subtitle {
-  color: var(--text-tertiary);
+/* 二级页面（运行环境）面包屑：左侧一级导航仍高亮所属的「通用」，页头用「通用 / 运行环境」说清从属关系 */
+.page-crumbs { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; }
+.page-crumb {
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font);
   font-size: 13px;
   line-height: 20px;
-  letter-spacing: 0.01em;
+  cursor: pointer;
 }
+.page-crumb:hover { color: var(--text-primary); }
+.page-crumb-sep { color: var(--text-tertiary); font-size: 16px; line-height: 28px; }
+#pageEnv .page-crumbs .page-title { margin-right: 0; }
+
+/* 一级页面切换由左侧导航负责，各页不再需要「← 返回」；这里只兜底旧标记。 */
+#pageGeneral > .header { display: none; }
 
 /* 页头按钮收紧一档，避免抢标题的视觉重心 */
 #consoleContent .page-header .btn { height: 32px; padding: 0 12px; font-size: 12.5px; }
@@ -251,7 +260,8 @@ body.console-surface {
 
 #pageGeneral > .page-header { grid-area: head; margin-bottom: 0; }
 #statusCard { grid-area: status; }
-#pageGeneral .main-actions { grid-area: actions; align-self: stretch; justify-content: center; }
+/* 主操作卡按内容高度收起：不再被状态卡拉伸出一大片上下空白 */
+#pageGeneral .main-actions { grid-area: actions; align-self: start; }
 #crashNote { grid-area: crash; }
 #envWarnCard { grid-area: envwarn; }
 #portWarnCard { grid-area: portwarn; }
@@ -280,6 +290,8 @@ body.console-surface {
 
 /* 设置行里的操作按钮比页头再小一档 */
 .settings-group .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
+
+/* 端口 chip：单击即可编辑；小字「修改」让外观说出交互，而不是只靠 title */
 
 #envCards {
   display: grid;
@@ -329,6 +341,9 @@ body.console-surface {
   font-size: 12px;
   line-height: 18px;
 }
+
+/* 状态提示为空时不占 flex gap（否则两个空提示会在检查点与折叠区之间叠出约 30px 空白） */
+.diag-card > .recovery-hint:empty { display: none; }
 
 .diag-note.warn { background: var(--warning-tint); color: var(--warning-text); }
 .diag-note-icon { flex: none; font-weight: 700; color: var(--success-text); }
@@ -413,7 +428,9 @@ body.console-surface {
 /* 日志区 + 反馈区 */
 .logs-head { display: flex; align-items: center; gap: 10px; margin-bottom: 0; flex-wrap: wrap; }
 .logs-head .recovery-title { margin: 0; }
-.logs-head #logHint { margin-left: auto; }
+/* 复制/清空只作用于运行日志：跟日志卡片同一作用域，不再挂在页头隔着一张诊断卡 */
+.logs-head-actions { display: flex; flex: none; gap: 8px; margin-left: auto; }
+.logs-head-actions .btn { height: 28px; padding: 0 10px; font-size: 12px; }
 
 /* 服务侧失败的一句话原因：只有真的出过事时才占版面（就绪后主进程会清掉 serviceError） */
 .logs-cause {
@@ -571,20 +588,34 @@ body.console-surface {
 /* 只做文字说明：这里不放跳转按钮，插件管理仍走 DSH 内置插件市场 */
 .plugin-page-intro {
   margin-bottom: 16px;
-  padding: 12px 16px;
+  padding: 10px 16px;
   border: 0;
   border-radius: var(--radius-md);
   background: var(--inset);
 }
 
 .plugin-page-heading {
-  margin-bottom: 4px;
-  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
   font-weight: 500;
   line-height: 22px;
+  cursor: pointer;
+  list-style: none;
 }
+.plugin-page-heading::-webkit-details-marker { display: none; }
+.plugin-page-heading::after {
+  content: '展开说明';
+  margin-left: auto;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+.plugin-page-intro[open] .plugin-page-heading::after { content: '收起'; }
 
 .plugin-page-subtitle {
+  margin-top: 8px;
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 20px;
@@ -655,9 +686,10 @@ body.console-surface {
 }
 
 .plugin-toolbar .plugin-search {
-  /* 独占一行：flex-basis 100% 保证它总是换到筛选/操作按钮的下一行，而不是挤在它们中间 */
-  flex: 1 1 100%;
+  /* 与筛选/操作同一行：弹性宽度居中，窄窗口按 flex-wrap 自然换行 */
+  flex: 1 1 240px;
   min-width: 200px;
+  max-width: 360px;
   width: auto;
   height: 34px;
   line-height: 32px;
@@ -799,7 +831,7 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
   white-space: nowrap;
 }
 
-/* 标题行右端的标签组：一枚插件可以同时挂「DSHL预装」与「官方推荐」 */
+/* 标题行右端的标签组：一枚插件可以同时挂「DSHL 预装」与「官方推荐」 */
 .plugin-badges {
   display: flex;
   flex: none;
@@ -1105,6 +1137,7 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   grid-column: 2;
   grid-row: 1;
   padding: 10px 24px;
@@ -1125,8 +1158,14 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
   background: var(--warning);
 }
 
-.pending-bar-text { font-weight: 600; }
-.pending-bar-hint { color: var(--text-secondary); }
+.pending-bar-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .pending-bar .btn { margin-left: auto; flex: none; height: 28px; padding: 0 12px; font-size: 12px; }
 
 /* 插件开关反馈：启停后 DSH 页面会延迟 1s 自动刷新，先给用户一个短提示。 */

@@ -6,7 +6,7 @@
 // 这里钉住三件事：
 //   ① 失败原因必须分类（网络不可达 / 访问受限 / 无发布信息 / 校验失败 / 安装失败），
 //      每类都给「手动下载」这条自动更新之外的出路；
-//   ② 控制台版本行与更新窗口都能看到分类后的短标签，失败提示常驻（不再 8 秒消失）；
+//   ② 控制台版本行与更新窗口都能看到分类后的短标签，失败提示常驻（不再自动消失）；
 //   ③ 两处界面都有「手动下载」按钮，走固定命令 openLauncherDownload（不接收 URL 参数），
 //      控制台与更新窗口两个 IPC 通道都放行。
 'use strict'
@@ -83,7 +83,7 @@ test('控制台：失败态显示分类短标签 + 常驻提示 + 手动下载�
     const bare = app.includes(kind + ": '" + label + "'")
     assert.ok(quoted || bare, `缺少 ${kind} 的短标签`)
   }
-  // 失败态：sticky（不再 8 秒消失），tooltip 带完整原因 + 行动指引
+  // 失败态：sticky（不再自动消失），tooltip 带完整原因 + 行动指引
   assert.match(app, /else if \(u\.status === 'error'\) \{ text = updaterFailureLabel\(u\); title = updaterFailureTitle\(u\); sticky = true; \}/,
     '失败提示要常驻且带完整 tooltip')
   // 手动下载按钮：只在失败态出现，点击走固定命令

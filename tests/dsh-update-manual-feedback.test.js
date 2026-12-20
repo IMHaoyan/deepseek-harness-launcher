@@ -99,13 +99,13 @@ test('检查卡死：看门狗超时给错误态并复位 checking，之后的�
   assert.match(dshUpdater.getState().error, /运行环境未就绪/, '第二轮照常给出结果')
 })
 
-test('渲染层：点击当刻就反馈，且"检查中"提示不参与 8 秒自动清除', () => {
+test('渲染层：点击当刻就反馈，且"检查中"提示不参与 3 秒自动清除', () => {
   const app = read('ui-src/app.js')
   const built = read('wwwroot/app.js')
 
-  // 提示函数支持 sticky：只有终态才挂 8 秒定时器
+  // 提示函数支持 sticky：只有终态才挂 3 秒定时器
   assert.match(app, /function flashVersionHint\(el, text, title, key, opts\)/, 'flashVersionHint 要能区分"还没结束"的提示')
-  assert.match(app, /if \(text && !\(opts && opts\.sticky\)\)/, 'sticky 提示不能被 8 秒定时器清掉')
+  assert.match(app, /if \(text && !\(opts && opts\.sticky\)\)/, 'sticky 提示不能被 3 秒定时器清掉')
 
   // 点击处理：先显示"正在检查更新…"，再发 IPC（顺序不能反，否则慢检查又会出现空窗期）
   const clickStart = app.indexOf("$('btnDshCheckHover').addEventListener")
@@ -124,6 +124,20 @@ test('渲染层：点击当刻就反馈，且"检查中"提示不参与 8 秒自
 
   // 打包产物就是线上那份：src 改了必须同步 build:assets
   assert.equal(built, app, 'wwwroot/app.js 未同步：请执行 npm run build:assets')
+})
+
+test('渲染层：启动器版本行「检查更新」点击当刻反馈，开发模式给出明确文案而不是沉默', () => {
+  const app = read('ui-src/app.js')
+  const clickStart = app.indexOf("$('btnUpCheckNow').addEventListener")
+  assert.ok(clickStart > 0, '找不到启动器检查按钮的点击处理')
+  const clickBlock = app.slice(clickStart, clickStart + 900)
+  const hintPos = clickBlock.indexOf("flashVersionHint(rowHint, '正在检查更新…'")
+  const ipcPos = clickBlock.indexOf("cmd('updaterCheck')")
+  assert.ok(hintPos > 0, '点击处理里要先给即时反馈')
+  assert.ok(ipcPos > hintPos, '即时反馈必须发在 IPC 之前')
+  assert.match(clickBlock, /r\.status === 'dev'/, '开发模式返回 status=dev 时要走渲染')
+  assert.match(app, /u\.status === 'dev'\) \{\s*text = '开发模式不检查更新'/, '状态 dev 必须有可见提示（不能点了像没反应）')
+  assert.match(app, /hoverCheck\.title = u\.status === 'dev'/, '开发模式按钮 title 要说明原因')
 })
 
 test('主进程：两处 dshCheckNow 都必须接住异步检查的 rejection（否则界面永远等不到反馈）', () => {

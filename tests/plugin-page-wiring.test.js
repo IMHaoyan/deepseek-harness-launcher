@@ -30,7 +30,7 @@ test('左侧新增插件导航，插件页容器与搜索/筛选入口齐全', (
   assert.match(html, /<span class="page-title">插件管理<\/span>/, '页面标题应为「插件管理」')
 })
 
-test('插件管理页：定位说明 + 绿色「DSHL预装」/ 蓝色「官方推荐」两枚标签', () => {
+test('插件管理页：定位说明 + 绿色「DSHL 预装」/ 蓝色「官方推荐」两枚标签', () => {
   assert.match(html, /class="plugin-page-intro"/, '页面应有定位说明条')
   assert.match(html, /Profile 中的其他插件/, '说明里要交代下半是 Profile 中的其他插件')
   assert.match(html, /不在 DSHL 清单中/, '说明里要写清这些包不归 DSHL 管（所以只给停用/卸载）')
@@ -38,10 +38,10 @@ test('插件管理页：定位说明 + 绿色「DSHL预装」/ 蓝色「官方�
   assert.doesNotMatch(html, /btnOpenDshMarket/, '说明条不再放跳转按钮（已按用户要求去掉）')
   assert.doesNotMatch(main, /openDshPluginMarket/, '不应保留页面驱动的市场跳转实现')
   assert.doesNotMatch(app, /btnOpenDshMarket/, '渲染层不应再有跳转按钮接线')
-  assert.match(main, /label: o\.autoInstall \? 'DSHL预装' : String\(o\.offLabel/, 'DSHL 预装这枚标签应叫「DSHL预装」')
+  assert.match(main, /label: o\.autoInstall \? 'DSHL 预装' : String\(o\.offLabel/, 'DSHL 预装这枚标签应叫「DSHL 预装」')
   assert.match(main, /key: 'official', label: '官方推荐', tone: 'official'/, '官方推荐是第二枚标签')
   assert.match(main, /id: 'bridge-next',[\s\S]{0,200}?autoInstall: true,/, '手机连接（npm 托管）也是预装集合成员')
-  assert.match(app, /plugin-badge-preinstall/, 'DSHL预装标签应渲染绿色胶囊')
+  assert.match(app, /plugin-badge-preinstall/, 'DSHL 预装标签应渲染绿色胶囊')
   assert.match(app, /plugin-badge-official/, '官方推荐标签要渲染另一种胶囊')
   assert.match(css, /\.plugin-badge-preinstall[^}]*\{[^}]*flex: none;/, '标签应是标题行右端的胶囊（不再跟在包名后面）')
   // 2026-10 视觉重设计：归属标签是元信息，改成小号软色胶囊（11px，小于 14.5px 标题），不再做成比标题更大的色块
@@ -135,7 +135,7 @@ test('Profile 中的其他插件：真跑渲染 —— 清单内先渲染、小�
     .every((c) => c.className.includes('plugin-card-other') === String(c.dataset.pluginId).startsWith('profile:'))
 
   const list = [
-    { id: 'dshmarket', name: '插件市场', installed: true, enabled: true, tags: [{ key: 'preinstall', label: 'DSHL预装' }] },
+    { id: 'dshmarket', name: '插件市场', installed: true, enabled: true, tags: [{ key: 'preinstall', label: 'DSHL 预装' }] },
     // 关掉自动安装的预装插件：标签换了中性文案、但**没有被错划进这一组**
     { id: 'rewind', name: '对话回退', installed: true, enabled: true, tags: [{ key: 'preinstall', label: '已关闭自动安装' }] },
     { id: 'profile:dsh-image-gen', name: 'dsh-image-gen', installed: true, enabled: true, tags: [] },
@@ -194,10 +194,11 @@ test('插件卡片：状态/开关 + 一键安装契约', () => {
   assert.match(html, /id="consoleToast"/, '控制台应有插件启停反馈 toast')
   assert.match(app, /function showConsoleToast\(text\)/, '控制台应实现 toast 展示')
   assert.match(app, /r\.restartPending/, '开关成功回调应提示需要重启生效')
-  assert.match(html, /id=\"pendingRestartHint\"/, '提示条应显示重启文案')
-  assert.match(html, /重启后才会生效/, '提示条默认文案应为重启提示')
+  assert.match(html, /id="pendingRestartText"/, '提示条应显示待生效的插件')
+  assert.match(html, /id="btnApplyRestart"[^>]*>立即重启</, '提示条按钮统一为「立即重启」')
   assert.ok(!/dataset\.mode = mode/.test(app), '提示条不应再按模式切换')
-  assert.match(app, /'立即重启生效'/, '按钮文案统一为立即重启生效')
+  assert.match(app, /'插件变更待生效：' \+ what/, '提示条文案只说待生效，不重复「重启」')
+  assert.match(app, /'立即重启'/, '按钮文案统一为立即重启')
   assert.match(main, /toggleAction: toggle \? 'toggle' : ''/, '可识别的 npm 插件安装后应显示真实开关')
   assert.match(app, /function renderInstallAll\(info, list\)/, '控制台应渲染一键安装进度')
 })
@@ -212,11 +213,11 @@ test('插件动作全程有反馈：点击即说明在做什么，结束必须�
   assert.match(handler, /约 10~60 秒/, '耗时要与说明页 plugin 档同口径（10~60 秒）')
   assert.match(handler, /const needsRestart = defer \|\| r\.restartPending/, '成功 toast 要区分「已重启」与「待重启」')
   assert.match(handler, /showConsoleToast\(`✕ \$\{verb\}「\$\{name\}」失败/, '失败也要有 toast（卡片可能已被重渲染换掉）')
-  assert.match(handler, /needsRestart[\s\S]{0,140}?点顶部「立即重启生效」后生效/, '挂起生效的措辞要指路')
+  assert.match(handler, /needsRestart[\s\S]{0,140}?点顶部「立即重启」后生效/, '挂起生效的措辞要指路')
   assert.match(handler, /服务已重启生效`\)/, '已生效的措辞要说明服务已重启')
   assert.match(handler, /const defer = action === 'install'/, '更新/安装类动作默认「延迟生效」')
   assert.match(handler, /action === 'update' \|\| action === 'reinstall'/, '更新/重装也走延迟生效')
-  assert.match(handler, /defer\s*\n?\s*\? '会直接更新 profile，不打断正在运行的服务；改完点顶部「立即重启生效」一次性生效'/, '延迟模式提示要说明不会自动重启')
+  assert.match(handler, /defer\s*\n?\s*\? '会直接更新 profile，不打断正在运行的服务；改完点顶部「立即重启」一次性生效'/, '延迟模式提示要说明不会自动重启')
   assert.match(main, /const defer = !!\(value && value\.defer\)/, 'pluginAction 必须支持 defer 透传')
   const iRefresh = handler.indexOf("cmd('pluginsGetState')")
   const iToast = handler.indexOf('showConsoleToast')
@@ -311,7 +312,7 @@ test('插件变更挂起：批量安装不中途重启，顶部提示条一键�
   assert.match(html, /id="pendingRestartBar"/, '应有插件变更提示条')
   assert.match(html, /id="btnApplyRestart"/, '提示条应有立即重启按钮')
   assert.match(main, /function deferPluginChange\(verb, name, label\)/, '主进程挂起逻辑统一按重启生效')
-  assert.match(main, /async function applyPendingPluginChanges\(trigger = 'user'\)/, '应有「立即重启生效」入口（带触发来源，区分用户点击 / 批量更新收尾）')
+  assert.match(main, /async function applyPendingPluginChanges\(trigger = 'user'\)/, '应有「立即重启」入口（带触发来源，区分用户点击 / 批量更新收尾）')
   assert.match(main, /case 'pluginsApplyRestart'/, '应有生效命令')
   assert.match(main, /pluginPendingRestart: \{/, 'state 应下发挂起状态')
   assert.match(main, /deferPluginChange\(action, descriptor\.npm, descriptor\.name\)/, '推荐插件应支持延迟重启，且动词跟随真实动作（update/reinstall 不能写成已安装）')
@@ -637,8 +638,8 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
 
   // 3e. 归属标签：一枚插件可以挂多枚（key 是筛选依据，label 只给人看）
   const tagKeys = (id) => catalog.find((c) => c.id === id).tags.map((t) => t.key)
-  assert.deepEqual(tagKeys('dshmarket'), ['preinstall', 'official'], '插件市场：DSHL预装 + 官方推荐 两枚都有')
-  assert.deepEqual(tagKeys('bridge-next'), ['preinstall'], '手机连接：只有 DSHL预装')
+  assert.deepEqual(tagKeys('dshmarket'), ['preinstall', 'official'], '插件市场：DSHL 预装 + 官方推荐 两枚都有')
+  assert.deepEqual(tagKeys('bridge-next'), ['preinstall'], '手机连接：只有 DSHL 预装')
   assert.deepEqual(tagKeys('usage-billing'), ['preinstall'])
   assert.deepEqual(tagKeys('better-sidebar'), ['official'], '增强侧边栏是手动安装项，只挂官方推荐')
   assert.deepEqual(tagKeys('context'), ['official'], '上下文洞察同上')
@@ -648,14 +649,14 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   for (const card of catalog) {
     for (const t of card.tags) assert.ok(t.key && t.label && t.tone, card.id + ' 的标签缺少 key/label/tone')
   }
-  // 关掉自动安装之后：label 换成中性状态说明，但 key 还在 —— 不会被「DSHL预装」筛没
+  // 关掉自动安装之后：label 换成中性状态说明，但 key 还在 —— 不会被「DSHL 预装」筛没
   const tagsOf = new Function(...names, src + '\nreturn pluginTagsOf')(...names.map((k) => ctx[k]))
-  assert.deepEqual(tagsOf({ preset: true, autoInstall: true }), [{ key: 'preinstall', label: 'DSHL预装', tone: 'preinstall' }])
+  assert.deepEqual(tagsOf({ preset: true, autoInstall: true }), [{ key: 'preinstall', label: 'DSHL 预装', tone: 'preinstall' }])
   assert.deepEqual(tagsOf({ preset: true, autoInstall: false }), [{ key: 'preinstall', label: '已关闭自动安装', tone: 'muted' }])
   assert.deepEqual(tagsOf({ preset: true, autoInstall: false, offLabel: 'payload 不可用' })[0].label, 'payload 不可用',
     '关掉自动安装时用调用方给的状态文案')
   assert.deepEqual(tagsOf({ preset: true, official: true, autoInstall: true }).map((t) => t.label),
-    ['DSHL预装', '官方推荐'], '两枚标签的顺序：先预装、后官方推荐')
+    ['DSHL 预装', '官方推荐'], '两枚标签的顺序：先预装、后官方推荐')
   assert.deepEqual(tagsOf({ preset: false, official: false }), [], '既不是预装也没被官方推荐 → 没有标签')
 
   // 4. 真 pendingAutoInstallPlugins：默认代装集合 = 注册表里 autoInstall 的那批，且只挑缺失的
@@ -669,7 +670,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   ], '默认代装集合应保持稳定（手机连接 + MCP 连接器 + 用量与计费 / 技能管理 / 对话回退）')
   for (const d of registry.filter((x) => x.autoInstall)) {
     const card = catalog.find((c) => c.id === d.id)
-    assert.deepEqual(card.tags.map((t) => t.label), ['DSHL预装'], d.id + ' 卡片应标「DSHL预装」')
+    assert.deepEqual(card.tags.map((t) => t.label), ['DSHL 预装'], d.id + ' 卡片应标「DSHL 预装」')
     assert.match(card.status.label, /已启用|已安装/, d.id + ' 已装时状态应为已启用/已安装')
   }
 
@@ -723,20 +724,20 @@ test('点插件标题 → 系统默认浏览器打开它的 GitHub 发布页（�
   assert.match(css, /button\.plugin-name:hover/, '可点标题要有 hover 反馈')
 })
 
-test('筛选按钮：六档单选（全部 / DSHL预装 / Deepseek 官方推荐 / 其他 / 已安装 / 未安装），默认全部', () => {
+test('筛选按钮：六档单选（全部 / DSHL 预装 / DeepSeek 官方推荐 / 其他 / 已安装 / 未安装），默认全部', () => {
   for (const f of ['all', 'preinstall', 'official', 'other', 'installed', 'available']) {
     assert.match(html, new RegExp('data-plugin-filter="' + f + '"'), '筛选按钮缺少 ' + f)
   }
   assert.match(html, /class="chip checked" data-plugin-filter="all">全部</, '默认（未点击前）选中的是「全部」')
-  assert.match(html, /data-plugin-filter="preinstall">DSHL预装</, '预装筛选按钮文案应为「DSHL预装」')
-  assert.match(html, /data-plugin-filter="official">Deepseek 官方推荐</, '官方推荐筛选按钮文案')
+  assert.match(html, /data-plugin-filter="preinstall">DSHL 预装</, '预装筛选按钮文案应为「DSHL 预装」')
+  assert.match(html, /data-plugin-filter="official">DeepSeek 官方推荐</, '官方推荐筛选按钮文案')
   assert.match(html, /data-plugin-filter="other">其他</, '「其他」按钮文案')
   assert.ok(html.indexOf('id="pluginFilters"') < html.indexOf('id="pluginSearch"'), '筛选按钮组要排在搜索框之前')
-  // 工具栏两行布局：第一行「筛选（左）+ 操作按钮（贴右）」，搜索框独占第二行
-  assert.ok(html.indexOf('class="plugin-toolbar-actions"') < html.indexOf('id="pluginSearch"'),
-    '操作按钮要排在搜索框之前，换行后搜索框才落在下一行')
-  assert.match(css, /\.plugin-toolbar \.plugin-search \{\n  [^}]*flex: 1 1 100%;/,
-    '搜索框要独占一行（flex-basis 100%），否则宽窗口下又会挤回第一行')
+  // 工具栏单行布局：筛选（左）+ 搜索（中，弹性宽度）+ 操作按钮（贴右）；窄窗口自动换行
+  assert.ok(html.indexOf('id="pluginSearch"') < html.indexOf('class="plugin-toolbar-actions"'),
+    '搜索框要排在操作按钮之前，三者同一行从左到右排列')
+  assert.match(css, /\.plugin-toolbar \.plugin-search \{\n  [^}]*flex: 1 1 240px;/,
+    '搜索框与筛选/操作同行（弹性宽度），窄窗口再换行')
   assert.match(css, /\.plugin-toolbar-actions \{[\s\S]{0,140}?margin-left: auto;/,
     '操作按钮在同一行贴右对齐')
   assert.match(css, /\.plugin-filter-sep \{/, '标签维与安装状态维之间要有分隔，免得读成一串同义选项')
@@ -754,7 +755,7 @@ test('筛选按钮：六档单选（全部 / DSHL预装 / Deepseek 官方推荐 
   assert.equal(matches(both, 'preinstall', ''), true)
   assert.equal(matches(both, 'official', ''), true, '一枚插件能同时命中两档标签筛选')
   assert.equal(matches(both, 'other', ''), false, '带标签的不进「其他」')
-  assert.equal(matches(officialOnly, 'preinstall', ''), false, '官方推荐 ≠ DSHL预装')
+  assert.equal(matches(officialOnly, 'preinstall', ''), false, '官方推荐 ≠ DSHL 预装')
   assert.equal(matches(presetOff, 'preinstall', ''), true, '关掉自动安装的仍算 DSHL 预装成员')
   assert.equal(matches(bare, 'other', ''), true, '「其他」= 两枚标签都不带')
   assert.equal(matches(officialOnly, 'installed', ''), false, '安装状态档照旧')
@@ -1071,7 +1072,7 @@ test('默认代装：只装缺失且未被卸载的，一次装完全部只重�
   assert.equal(Config.pluginGateNotice, null)
   assert.deepEqual(api.ackPluginGateNotice(), { ok: true, already: true }, '重复 ack 不报错')
 })
-test('挂起变更统一走重启：任何插件变更都只提供「立即重启生效」', async () => {
+test('挂起变更统一走重启：任何插件变更都只提供「立即重启」', async () => {
   const start = main.indexOf('function deferPluginChange(')
   const end = main.indexOf('// 插件市场默认安装', start)
   assert.ok(start > 0 && end > start, '找不到 pending 函数块')

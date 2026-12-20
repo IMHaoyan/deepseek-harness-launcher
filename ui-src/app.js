@@ -123,12 +123,16 @@ const zoomWidgets = {
   web: makeZoomWidget('btnWebZoom', 50, 300, 'setWebZoom', 'resetWebZoom'),
 };
 
-// ---------- 服务端口控件：双击变输入框（1024–65535），保存后服务自动切换端口 ----------
+// ---------- 服务端口控件：单击变输入框（1024–65535），保存后服务自动切换端口 ----------
 function initPortWidget() {
   const el = $('btnPort');
   const ui = { value: 3080, editing: false };
-  const setText = () => { el.textContent = String(ui.value); };
-  el.addEventListener('dblclick', () => {
+  const setText = () => {
+    el.textContent = String(ui.value);
+    el.setAttribute('aria-label', `服务端口 ${ui.value}，点击修改`);
+  };
+  setText();
+  el.addEventListener('click', () => {
     if (ui.editing) return;
     ui.editing = true;
     const input = document.createElement('input');
@@ -143,7 +147,13 @@ function initPortWidget() {
     input.focus();
     input.select();
     let done = false;
-    const finish = () => { if (done) return; done = true; ui.editing = false; input.remove(); setText(); };
+    const finish = () => {
+      if (done) return;
+      done = true;
+      ui.editing = false;
+      input.remove();
+      setText();
+    };
     const commit = () => {
       const v = parseInt(input.value, 10);
       if (Number.isInteger(v) && v >= 1024 && v <= 65535) {
@@ -182,11 +192,15 @@ function buildChips(containerId, items, checkedKey, onPick) {
   }
 }
 
-// 开关型 chip（消息提醒 / 开机自启）
+// 开关型控件（消息提醒 / 开机自启 / 桌面快捷键模式）：拨杆语义，选中态不再用整块品牌蓝胶囊
 function renderToggleChip(id, enabled, labelOn, labelOff) {
-  const chip = $(id);
-  chip.textContent = enabled ? labelOn : labelOff;
-  chip.classList.toggle('checked', enabled);
+  const el = $(id);
+  if (!el) return;
+  el.classList.toggle('checked', enabled);
+  el.setAttribute('aria-checked', enabled ? 'true' : 'false');
+  const label = typeof el.querySelector === 'function' ? el.querySelector('.switch-label') : null;
+  if (label) label.textContent = enabled ? labelOn : labelOff;
+  else el.textContent = enabled ? labelOn : labelOff;
 }
 
 // cssZoom：控制台实际使用的 CSS 缩放值；与界面显示值一一对应
@@ -641,8 +655,11 @@ const ENV_KIND_LABELS = {
   none: '未安装',
 };
 
-// 卡片：{ badge: 'ok'|'warn'|'bad', name, version, detail, item, btnLabel, actHtml }
+// 卡片：{ badge: 'ok'|'warn'|'bad'|'optional', name, version, detail, item, btnLabel, actHtml }
+// optional = 可选组件未装（不影响使用，用中性提示而不是故障红叉）
 // btnLabel → 单项安装按钮（data-env-item，走事件委托）；actHtml → 自定义动作块（需要自己的 payload 时用）
+const ENV_BADGE_ICON = { ok: '✓', warn: '⚠', bad: '✕', optional: '–' };
+
 function envCardHtml(c) {
   const actions = c.actHtml
     ? `<div class="env-card-actions">${c.actHtml}</div>`
@@ -651,7 +668,7 @@ function envCardHtml(c) {
       : '';
   return `<div class="env-card">
     <div class="env-card-head">
-      <span class="env-badge env-badge-${c.badge}">${c.badge === 'ok' ? '✓' : c.badge === 'warn' ? '⚠' : '✕'}</span>
+      <span class="env-badge env-badge-${c.badge}">${ENV_BADGE_ICON[c.badge] || '✕'}</span>
       <span class="env-card-name">${c.name}</span>
       <span class="env-card-version">${c.version || ''}</span>
     </div>
@@ -673,6 +690,14 @@ function missingEnvItems(env) {
   if (env.plugin && env.plugin.status !== 'ok') items.push('plugin');
   return items;
 }
+
+// missingEnvItems 返回的是主进程协议里的键名（envInstall 按它执行）；界面文案必须映射成用户看得懂的名字
+const ENV_MISSING_LABELS = {
+  node: 'Node.js',
+  pnpm: 'pnpm',
+  dsh: 'DeepSeek Harness',
+  plugin: '桌面通知',
+};
 
 // Node.js 升级的唯一入口（首页状态卡 / 运行环境页的「Node.js 升级」卡共用）：
 // 先讲清代价（停服务、msi 需一次管理员授权），确认后把"升级"作为事实交给主进程；
@@ -811,7 +836,7 @@ function renderEnvSummary(env) {
   }
   {
     const p = env.plugin;
-    const badge = p.status === 'ok' ? 'ok' : 'bad';
+    const badge = p.status === 'ok' ? 'ok' : 'optional';
     const detail = p.status === 'ok' ? (p.path || '') : '不装也能正常使用，只是少了完成/提问的托盘提醒';
     cards.push({ badge, name: '桌面通知（可选）', version: '', detail, item: 'plugin', btnLabel: p.status === 'ok' ? '' : '安装桌面通知' });
   }
@@ -837,7 +862,12 @@ function renderEnvSummary(env) {
   const missing = missingEnvItems(env);
   const btn = $('btnEnvInstallAll');
   btn.disabled = missing.length === 0;
-  $('envInstallHint').textContent = missing.length === 0 ? '环境已就绪 ✓' : `缺失：${missing.join('、')}（安装过程实时显示进度与日志）`;
+  const missingLabels = missing.map((k) => ENV_MISSING_LABELS[k] || k);
+  const coreMissing = missing.some((k) => k !== 'plugin');
+  $('envInstallHint').textContent = missing.length === 0 ? '环境已就绪 ✓'
+    : coreMissing
+      ? `缺失：${missingLabels.join('、')}（安装过程实时显示进度与日志）`
+      : `可选组件未安装：${missingLabels.join('、')}（不影响使用；安装过程实时显示进度与日志）`;
 }
 
 // 安装任务视图：阶段列表 + 进度条 + 阶段说明 + 日志
@@ -1547,7 +1577,7 @@ function renderDesktopShell(info) {
   if (info) {
     if (info.restartPending) text = '重启启动器后生效';
     else if (!enabled) text = '';
-    else if (info.active) text = '已生效';
+    else if (info.active) text = ''; // 健康态由开关本身（开启 + aria-checked）表达，仅异常才占版面
     else if (DESKTOP_SHELL_REASON_TEXT[info.reason]) text = DESKTOP_SHELL_REASON_TEXT[info.reason];
     else if (info.reason === 'disabled') text = '重启启动器后生效';
     else if (info.reason === 'initializing' || info.reason === 'service-not-running') text = '等待服务启动…';
@@ -1568,7 +1598,8 @@ function renderNotifyCategories(cats) {
   for (const item of NOTIFY_CATEGORY_VALUES) {
     const on = c[item.key] !== false;
     const chip = document.createElement('button');
-    chip.className = 'chip' + (on ? ' checked' : '');
+    // multi：多选项的选中态带 ✓ 前缀，与单选胶囊（标题栏颜色 / 更新渠道等）区分开
+    chip.className = 'chip multi' + (on ? ' checked' : '');
     chip.textContent = item.label;
     chip.title = (on ? '已开启' : '已关闭') + '：点击切换（关闭后该类系统通知不再弹出，日志仍逐条记录）';
     chip.addEventListener('click', () => { void cmd('setNotifyCategory', { key: item.key, value: !on }) });
@@ -1607,7 +1638,9 @@ function setRecoveryDiagStatus(text, kind) {
 }
 
 // 单个检查点：紧凑一行（名字 · 时间/环境 · 目录 / 回退并重启），不再是一整张卡
-function recoverySlotEl(s) {
+// opts.demote：服务健康时的常驻最新检查点 —— 回退是救火动作，健康态降级为普通次按钮（不再红字抢眼）
+function recoverySlotEl(s, opts) {
+  const demote = !!(opts && opts.demote);
   const el = document.createElement('div');
   el.className = 'recovery-row';
 
@@ -1634,8 +1667,9 @@ function recoverySlotEl(s) {
   openBtn.title = '打开该检查点的目录';
   openBtn.addEventListener('click', () => { void cmd('openHealthSnapshot', { slotId: s.slotId }) });
   const restoreBtn = document.createElement('button');
-  restoreBtn.className = 'btn sm danger';
+  restoreBtn.className = 'btn sm' + (demote ? '' : ' danger');
   restoreBtn.textContent = '回退并重启';
+  restoreBtn.title = '用这份检查点的配置覆盖当前配置，并重启服务（会中断正在运行的会话）';
   restoreBtn.disabled = !s.valid;
   restoreBtn.addEventListener('click', () => { void doRestoreSlot(s) });
   actions.appendChild(openBtn);
@@ -1932,9 +1966,11 @@ function renderRecovery(state) {
   const rest = groups.rest;
   const slotCount = $('recoverySlotCount');
   if (slotCount) slotCount.textContent = rest.length ? `（还有 ${rest.length} 条）` : '';
-  const fillSlots = (wrap, items, emptyText) => {
+  // 健康态判定：服务在运行、没有任何异常/崩溃/回退记录，也没有插件冲突面板
+  const healthy = !!(state && state.running) && notes.length === 0 && !!(state && !(state.pluginUi && state.pluginUi.degraded));
+  const fillSlots = (wrap, items, emptyText, opts) => {
     if (!wrap) return;
-    const sig = JSON.stringify(items);
+    const sig = JSON.stringify({ items, demote: !!(opts && opts.demote) });
     if (wrap.dataset.sig === sig) return;
     wrap.dataset.sig = sig;
     wrap.textContent = '';
@@ -1946,9 +1982,9 @@ function renderRecovery(state) {
       wrap.appendChild(empty);
       return;
     }
-    for (const s of items) wrap.appendChild(recoverySlotEl(s));
+    for (const s of items) wrap.appendChild(recoverySlotEl(s, opts));
   };
-  fillSlots($('recoverySlotsLatest'), latest ? [latest] : [], '还没有检查点：服务正常启动一次后会自动记录。');
+  fillSlots($('recoverySlotsLatest'), latest ? [latest] : [], '还没有检查点：服务正常启动一次后会自动记录。', { demote: healthy });
   fillSlots($('recoverySlots'), rest, '没有更早的检查点。');
 
   // 服务状态 + 操作按钮
@@ -2176,7 +2212,7 @@ $('btnLogCopyAll').addEventListener('click', async () => {
   } catch {
     btn.textContent = '复制失败';
   }
-  setTimeout(() => { btn.textContent = '复制'; }, 2000);
+  setTimeout(() => { btn.textContent = '复制日志'; }, 2000);
 });
 
 // ---------- 日志来源切换 ----------
@@ -2275,8 +2311,8 @@ $('btnEnvRetry').addEventListener('click', () => {
 });
 $('btnEnvOpenInstallLog').addEventListener('click', () => void cmd('openInstallLog'));
 
-// 版本行内联检查结果提示：终态（已是最新/发现新版本/失败）8 秒后自动消失（新状态到达会重置计时）。
-// opts.sticky：「检查中…」这类"还没结束"的提示不参与 8 秒清除 —— 一次检查最坏可能几十秒到几分钟，
+// 版本行内联检查结果提示：终态（已是最新/发现新版本）3 秒后自动消失（新状态到达会重置计时）。
+// opts.sticky：「检查中…」这类"还没结束"的提示不参与 3 秒清除 —— 一次检查最坏可能几十秒到几分钟，
 // 提示先消失会让界面看起来"点了没反应"（2026-10 反馈），而后续状态推送会自己把它换掉。
 const versionHintTimers = {};
 function flashVersionHint(el, text, title, key, opts) {
@@ -2284,12 +2320,12 @@ function flashVersionHint(el, text, title, key, opts) {
   if (versionHintTimers[key]) { clearTimeout(versionHintTimers[key]); versionHintTimers[key] = null; }
   el.textContent = text;
   el.title = title || '';
-  if (text && !(opts && opts.sticky)) versionHintTimers[key] = setTimeout(() => { el.textContent = ''; el.title = ''; versionHintTimers[key] = null; }, 8000);
+  if (text && !(opts && opts.sticky)) versionHintTimers[key] = setTimeout(() => { el.textContent = ''; el.title = ''; versionHintTimers[key] = null; }, 3000);
 }
 
 // ---------- 自动更新（electron-updater → GitHub Releases） ----------
 // 启动器更新失败：按主进程给的 errorKind 给一句短标签（行内只放得下几个字），
-// 完整原因 + 手动下载指引放 tooltip；失败态提示常驻，不再 8 秒消失（要让人来得及看和操作）。
+// 完整原因 + 手动下载指引放 tooltip；失败态提示常驻，不再自动消失（要让人来得及看和操作）。
 const UPDATER_FAIL_LABELS = {
   network: '网络不可达',
   blocked: 'GitHub 访问受限',
@@ -2320,20 +2356,27 @@ function renderUpdater(u) {
   updateBtn.classList.toggle('update-ready', u.status === 'downloaded'); // 只对"已就绪"用绿色强调
   if (u.status === 'downloading') updateBtn.textContent = `下载中 ${u.percent || 0}%…`;
   else if (hasUpdate) updateBtn.textContent = `更新到 v${u.latest}`;
-  // 悬停"检查更新"按钮：有可用更新时隐藏（避免与"更新到 vX"并存）；检查中显示"检查中…"并禁用
+  // 版本行"检查更新"按钮常驻（有可用更新时隐藏，避免与"更新到 vX"并存）；检查中显示"检查中…"并禁用
   const hoverCheck = $('btnUpCheckNow');
   if (hoverCheck) {
     hoverCheck.style.display = hasUpdate ? 'none' : '';
     hoverCheck.disabled = u.status === 'checking';
     hoverCheck.textContent = u.status === 'checking' ? '检查中…' : '检查更新';
+    hoverCheck.title = u.status === 'dev'
+      ? '当前从源码运行（开发模式），启动器自动更新仅在安装版可用'
+      : '检查启动器更新';
   }
-  // 版本行内联检查结果反馈（终态 8 秒后自动消失；"检查中"常驻到结果到达，避免慢检查看起来没反应）
+  // 版本行内联检查结果反馈（终态 3 秒后自动消失；"检查中"常驻到结果到达，避免慢检查看起来没反应）
   const rowHint = $('updRowHint');
   if (rowHint) {
     let text = '';
     let title = '';
     let sticky = false;
     if (u.status === 'checking') { text = '正在检查更新…'; sticky = true; }
+    else if (u.status === 'dev') {
+      text = '开发模式不检查更新';
+      title = '当前从源码运行（开发模式），启动器自动更新仅在安装版可用；DSH 更新不受影响';
+    }
     else if (u.status === 'downloading') text = `发现新版本 v${u.latest}，下载中…`;
     else if (u.status === 'downloaded') text = `新版本 v${u.latest} 已就绪`;
     else if (u.status === 'up-to-date') text = '已是最新版本';
@@ -2359,8 +2402,22 @@ $('btnUpdateNow').addEventListener('click', () => {
   if (u && u.status === 'downloaded') void cmd('updaterInstall');
   else void cmd('updaterCheck');
 });
-// 主页面"启动器版本"行：悬停"检查更新"按钮
-$('btnUpCheckNow').addEventListener('click', () => void cmd('updaterCheck'));
+// 主页面"启动器版本"行：常驻"检查更新"按钮
+// 点击当刻就反馈，不等主进程状态推送；撞上在途检查时 checkForUpdates 不会再发 checking 事件，
+// 没有这段即时反馈，按钮看起来就像点了没反应。开发模式（未打包）主进程会直接回 status=dev。
+$('btnUpCheckNow').addEventListener('click', () => {
+  const rowHint = $('updRowHint');
+  const hoverCheck = $('btnUpCheckNow');
+  flashVersionHint(rowHint, '正在检查更新…', '', 'upd', { sticky: true });
+  if (hoverCheck) { hoverCheck.disabled = true; hoverCheck.textContent = '检查中…'; }
+  void cmd('updaterCheck').then((r) => {
+    if (r && r.status === 'dev') { renderUpdater(r); return; }
+    if (!r || !r.status) {
+      flashVersionHint(rowHint, '检查更新失败', '主进程未返回状态', 'upd');
+      if (hoverCheck) { hoverCheck.disabled = false; hoverCheck.textContent = '检查更新'; }
+    }
+  });
+});
 // 失败态「手动下载」：打开官方发布页（固定地址由主进程决定，界面不传 URL）
 $('btnUpManual').addEventListener('click', () => void cmd('openLauncherDownload'));
 
@@ -2559,7 +2616,7 @@ function renderDshUpdate(u) {
     compatEl.classList.toggle('hidden', !text);
   }
 
-  // 悬停"检查更新"按钮：已有更新/更新中时隐藏；检查中显示"检查中…"并禁用
+  // 版本行"检查更新"按钮常驻：已有更新/更新中时隐藏；检查中显示"检查中…"并禁用
   // 失败态（error）保留这个按钮：更新被拦下（目标版本低于当前/缓存已作废）时，用户需要一条"重新检查"的路，
   // 否则失败态下只剩「重试」，而重试走的是同一条被拦下的判定。
   const hoverCheck = $('btnDshCheckHover');
@@ -2568,7 +2625,7 @@ function renderDshUpdate(u) {
     hoverCheck.disabled = status === 'checking';
     hoverCheck.textContent = status === 'checking' ? '检查中…' : '检查更新';
   }
-  // 版本行内联检查结果反馈（终态 8 秒后自动消失；"检查中"常驻到结果到达，避免慢检查看起来没反应）
+  // 版本行内联检查结果反馈（终态 3 秒后自动消失；"检查中"常驻到结果到达，避免慢检查看起来没反应）
   const rowHint = $('dshUpdRowHint');
   if (rowHint) {
     let text = '';
@@ -2583,7 +2640,7 @@ function renderDshUpdate(u) {
     flashVersionHint(rowHint, text, status === 'error' ? (u.error || '') : '', 'dsh', { sticky });
   }
 
-  // 设置页不再有"DSH版本与更新"行：版本、检查、更新入口都在主页面行内
+  // 设置页不再有"DSH 版本与更新"行：版本、检查、更新入口都在主页面行内
 
   renderDshUpdateProgress(u);
   // DSH 更新待执行时隐藏独立的 Node 升级按钮（由「立即更新」一键串行带上）
@@ -2679,7 +2736,7 @@ $('btnDshUpdateNow').addEventListener('click', () => {
   else if (u.status === 'available') void startDshUpdateSmart();
   else void cmd('dshCheckNow');
 });
-// 主页面"DSH版本"行：悬停"检查更新"按钮
+// 主页面"DSH 版本"行：常驻"检查更新"按钮
 // 点击当刻就反馈，不等主进程状态推送：撞上在途检查（启动/定时检查或上一次点击）时，
 // 主进程会把这次点击并入并在结束后补查，状态推送可能几十秒后才到；这段空窗期界面必须已经显示"在检查"。
 $('btnDshCheckHover').addEventListener('click', () => {
@@ -2761,7 +2818,7 @@ function pluginCardEl(p) {
   const subtitle = document.createElement('div'); subtitle.className = 'plugin-subtitle';
   subtitle.textContent = p.subtitle || p.id;
 
-  // 归属标签（可多枚）放在标题行右端：DSHL预装 = 绿色，官方推荐 = 品牌蓝，
+  // 归属标签（可多枚）放在标题行右端：DSHL 预装 = 绿色，官方推荐 = 品牌蓝，
   // 中性的状态说明（已关闭自动安装 / 不自动安装 / 已关闭 / payload 不可用）走 muted 灰。
   const tags = Array.isArray(p.tags) ? p.tags : [];
   if (tags.length) {
@@ -2811,17 +2868,31 @@ function pluginCardEl(p) {
   if (p.status && p.status.title) statePill.title = p.status.title;
 
   const actions = document.createElement('div'); actions.className = 'plugin-actions';
+  const list = Array.isArray(p.actions) ? p.actions : [];
   // 版本提示：只有拿到 npm 侧最新版时才显示，避免「已是最新」是伪结论
   const latestKnown = !!(p.latestVersion && p.version && p.latestVersion === p.version);
   // 版本门禁预判（主进程给）：目标版本会被 DSH 拒绝时，这里不能写「可更新到 vX」——
   // 那是在承诺一个点下去必然失败的动作；改成"需授权"，按钮也由主进程换成「授权并更新」。
   const gated = !!(p.gate && p.gate.state === 'gated');
+  // 操作按钮文案已经写明「更新到 vX」时，不再在左侧重复一行「可更新到 vX」：
+  // 1024 视口下那一行会被省略号截断，而且信息与按钮完全一样。
+  const actionCarriesVersion = !!p.latestVersion && list.some((act) =>
+    act && typeof act.label === 'string' && act.label.includes('v' + p.latestVersion));
   if (p.outdated && p.latestVersion) {
-    const latest = document.createElement('span');
-    latest.className = 'plugin-latest' + (gated ? ' gate' : '');
-    latest.textContent = gated ? '需授权后更新到 v' + p.latestVersion : '可更新到 v' + p.latestVersion;
-    if (gated) latest.title = pluginGateHint(p);
-    actions.appendChild(latest);
+    if (gated) {
+      const latest = document.createElement('span');
+      latest.className = 'plugin-latest gate';
+      latest.textContent = '需授权后更新到 v' + p.latestVersion;
+      latest.title = pluginGateHint(p);
+      actions.appendChild(latest);
+    } else if (!actionCarriesVersion) {
+      // 忙态等暂时没有操作按钮的场景仍保留版本提示；挂 title 防窄卡片截断后看不全
+      const latest = document.createElement('span');
+      latest.className = 'plugin-latest';
+      latest.textContent = '可更新到 v' + p.latestVersion;
+      latest.title = latest.textContent;
+      actions.appendChild(latest);
+    }
   } else if (gated && !p.installed && p.latestVersion) {
     // 还没装、但 npm 上最新那版会被门禁拒绝：安装同样得先授权，先说清楚
     const latest = document.createElement('span');
@@ -2833,7 +2904,6 @@ function pluginCardEl(p) {
     const latest = document.createElement('span'); latest.className = 'plugin-latest'; latest.textContent = '已是最新';
     actions.appendChild(latest);
   }
-  const list = Array.isArray(p.actions) ? p.actions : [];
   if (!list.length && p.busy) {
     // 忙态文案由主进程给（安装中…/卸载中…/重新安装中…/更新中…）：带开关的卡片没有状态胶囊，
     // 这行就是"正在做什么"的唯一落点，泛泛的"正在处理…"说不清在做什么。
@@ -2937,7 +3007,7 @@ function renderPlugins(plugins, force) {
 }
 
 /**
- * 插件变更提示条：装了/卸了插件但还没重启时，内容区顶部常驻一条提醒 + 「立即重启生效」。
+ * 插件变更提示条：装了/卸了插件但还没重启时，内容区顶部常驻一条提醒 + 「立即重启」。
  * 状态由主进程持久化在配置里，所以关掉控制台再打开、甚至重启启动器都还在。
  */
 function renderPendingRestart(info) {
@@ -2949,25 +3019,25 @@ function renderPendingRestart(info) {
   const content = $('consoleContent');
   if (content) content.classList.toggle('with-pending-bar', !!count);
   const text = $('pendingRestartText');
-  const hint = $('pendingRestartHint');
   const btn = $('btnApplyRestart');
-  if (hint) hint.textContent = '重启后才会生效';
   if (btn) {
     // 重启本身就是一次 profile 操作：进行中（含状态推送到达时）绝不能再让它可点，
     // 旧实现每次状态推送都把它重置为 enabled，用户会看到按钮在"重启中…"和可点之间闪。
     const applying = !!window._applyRestartBusy;
     const locked = pluginOpBusyNow();
     btn.disabled = applying || locked;
-    btn.textContent = applying ? '重启中…' : '立即重启生效';
+    btn.textContent = applying ? '重启中…' : '立即重启';
     btn.title = locked && !applying ? '另一个插件操作正在进行，请稍候' : '立即重启 DSH 服务并刷新页面';
   }
   if (!count) {
     if (window._applyRestartBusy) window._applyRestartBusy = false; // 挂起项已清空：重启结束（或无需重启）
+    if (text) text.title = '';
     return;
   }
   if (text) {
     const what = names.length ? names.join('、') : (count + ' 个插件');
-    text.textContent = '插件已变更，需要重启服务：' + what;
+    text.textContent = '插件变更待生效：' + what;
+    text.title = text.textContent; // 插件多时可能被省略号截断，悬停看全
   }
 }
 
@@ -3181,11 +3251,11 @@ $('btnPluginEnvGrant').addEventListener('click', async () => {
   btn.disabled = false;
   btn.textContent = old;
   showConsoleToast(r && r.ok
-    ? (isBuildApproval ? '已允许构建脚本并补装完成，服务已重启生效' : '已授权并重新安装，点顶部「立即重启生效」后启用')
+    ? (isBuildApproval ? '已允许构建脚本并补装完成，服务已重启生效' : '已授权并重新安装，点顶部「立即重启」后启用')
     : ((isBuildApproval ? '允许或重试仍有失败：' : '授权或重试仍有失败：') + ((r && r.error) || '未知原因')));
 });
 
-// 重试失败项：只跑这批失败的插件，装完仍由顶部「立即重启生效」统一生效
+// 重试失败项：只跑这批失败的插件，装完仍由顶部「立即重启」统一生效
 $('btnPluginEnvRetry').addEventListener('click', async () => {
   const btn = $('btnPluginEnvRetry');
   const old = btn.textContent;
@@ -3196,7 +3266,7 @@ $('btnPluginEnvRetry').addEventListener('click', async () => {
   if (fresh) renderPlugins(fresh, true);
   btn.disabled = false;
   btn.textContent = old;
-  showConsoleToast(r && r.ok ? '重试已完成，点顶部「立即重启生效」后启用' : ('重试仍有失败：' + ((r && r.error) || '未知原因')));
+  showConsoleToast(r && r.ok ? '重试已完成，点顶部「立即重启」后启用' : ('重试仍有失败：' + ((r && r.error) || '未知原因')));
 });
 
 $('btnPluginEnvDismiss').addEventListener('click', () => {
@@ -3260,7 +3330,7 @@ $('pluginCards').addEventListener('click', async (e) => {
     if (!ok) return;
   }
   // 更新/安装类动作默认「延迟生效」：只改 profile、不自动重启，和「一键更新 / 一键安装」一致 ——
-  // 这样用户可以连续更新多个插件，最后点一次顶部「立即重启生效」。卸载保持立即重启（应急恢复用）。
+  // 这样用户可以连续更新多个插件，最后点一次顶部「立即重启」。卸载保持立即重启（应急恢复用）。
   const defer = action === 'install' || action === 'update' || action === 'reinstall'
     || action === 'grant-install' || action === 'grant-update';
   const old = btn.textContent;
@@ -3271,7 +3341,7 @@ $('pluginCards').addEventListener('click', async (e) => {
   const changeHint = (action === 'enable' || action === 'disable')
     ? '修改启用状态后，需要手动重启服务生效'
     : defer
-      ? '会直接更新 profile，不打断正在运行的服务；改完点顶部「立即重启生效」一次性生效'
+      ? '会直接更新 profile，不打断正在运行的服务；改完点顶部「立即重启」一次性生效'
       : '会停止并重启 DSH 服务，进行中的会话会中断，约 10~60 秒';
   setPluginCardFeedback(btn, `正在${verb}「${name}」…（${changeHint}）`);
   const r = await cmd('pluginAction', { id, action, defer });
@@ -3285,7 +3355,7 @@ $('pluginCards').addEventListener('click', async (e) => {
     // 成功必须自己说一声：卡片重渲染只是"状态变了"，不解释"刚刚发生了什么"
     const needsRestart = defer || r.restartPending;
     showConsoleToast(needsRestart
-      ? `已${verb}「${name}」；点顶部「立即重启生效」后生效`
+      ? `已${verb}「${name}」；点顶部「立即重启」后生效`
       : `已${verb}「${name}」，服务已重启生效`);
   }
   // 刷新放最后：重渲染会把上面写过的卡片节点换掉，失败提示靠 toast + 主进程下发的 error 落地
@@ -3309,7 +3379,7 @@ $('pluginCards').addEventListener('change', async (e) => {
   const r = await cmd('pluginAction', { id, action });
   if (r && r.ok) {
     const verb = turnOn ? '已开启' : '已关闭';
-    showConsoleToast(r.restartPending ? `插件${verb}；点顶部「立即重启生效」后生效` : `插件${verb}`);
+    showConsoleToast(r.restartPending ? `插件${verb}；点顶部「立即重启」后生效` : `插件${verb}`);
   }
   const fresh = await cmd('pluginsGetState');
   if (fresh) renderPlugins(fresh, true);
@@ -3437,16 +3507,6 @@ $('feedbackContact').addEventListener('input', () => {
   if ($('feedbackStatus').textContent === FEEDBACK_CONTACT_REQUIRED) showFeedbackStatus('', '');
 });
 // 反馈表单已从弹窗搬进「日志与反馈」页：入口只负责跳页并聚焦
-function openFeedback() {
-  showPage('logs');
-  showFeedbackStatus('', '');
-  const box = $('feedbackText');
-  if (box) {
-    box.focus();
-    box.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }
-}
-$('btnFeedback').addEventListener('click', openFeedback);
 $('btnFeedbackCopy').addEventListener('click', async () => {
   const text = $('feedbackText').value.trim();
   if (!text) { showFeedbackStatus('请先填写问题描述', 'error'); return; }

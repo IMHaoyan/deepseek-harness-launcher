@@ -49,12 +49,11 @@
     </div>
   </aside>
 
-  <!-- 插件变更提示条：装了/卸了插件但还没重启时显示，点右侧按钮立即重启生效 -->
+  <!-- 插件变更提示条：装了/卸了插件但还没重启时显示，点右侧按钮立即重启 -->
   <div id="pendingRestartBar" class="pending-bar hidden" role="status">
     <span class="pending-bar-dot" aria-hidden="true"></span>
     <span class="pending-bar-text" id="pendingRestartText"></span>
-    <span class="pending-bar-hint" id="pendingRestartHint">重启后才会生效</span>
-    <button class="btn primary sm" id="btnApplyRestart" title="立即重启 DSH 服务并刷新页面">立即重启生效</button>
+    <button class="btn primary sm" id="btnApplyRestart" title="立即重启 DSH 服务并刷新页面">立即重启</button>
   </div>
 
   <div id="consoleToast" class="console-toast hidden" role="status" aria-live="polite"></div>
@@ -68,10 +67,9 @@
   <div id="pageGeneral" class="page">
     <div class="page-header">
       <span class="page-title">通用</span>
-      <span class="page-subtitle" id="mainSubtitle">DeepSeek Harness Launcher</span>
     </div>
 
-    <!-- 运行状态卡：状态 / 地址 / 启动器版本 / DSH版本 统一标签列左对齐 -->
+    <!-- 运行状态卡：状态 / 地址 / 启动器版本 / DSH 版本 统一标签列左对齐 -->
     <section class="card" id="statusCard">
       <div class="row">
         <span class="label">状态</span>
@@ -93,7 +91,7 @@
         <button class="btn sm hidden" id="btnUpManual" title="在浏览器打开发布页手动下载安装包">手动下载</button>
       </div>
       <div class="row version-row">
-        <span class="label">DSH版本</span>
+        <span class="label">DSH 版本</span>
         <span class="version-value link" id="dshVersion" title="在浏览器打开 GitHub Release 页面">检测中…</span>
         <span class="version-target hidden" id="dshUpdTarget"></span>
         <span class="version-hint" id="dshUpdRowHint"></span>
@@ -189,14 +187,14 @@
       <div class="row">
         <span class="label">消息提醒</span>
         <div class="chips">
-          <button class="chip" id="btnNotify">开启</button>
+          <button class="switch" id="btnNotify" type="button" role="switch" aria-checked="true"><span class="switch-track"><span class="switch-thumb"></span></span><span class="switch-label">开启</span></button>
           <button class="btn sm" id="btnTest">测试通知</button>
         </div>
       </div>
       <div class="row long-label" title="开启后 DSH 以桌面运行时运行：快捷键不再受浏览器白名单限制（如 Ctrl+B）；登录授权页改由系统浏览器打开。需要重启启动器生效；首次启用会在下次服务重启时安装登录辅助，安装失败则保持网页模式（登录不受影响）。">
         <span class="label">桌面快捷键模式</span>
         <div class="chips">
-          <button class="chip" id="btnDesktopShell">开启</button>
+          <button class="switch" id="btnDesktopShell" type="button" role="switch" aria-checked="false"><span class="switch-track"><span class="switch-thumb"></span></span><span class="switch-label">开启</span></button>
           <span class="desktop-shell-hint" id="desktopShellHint"></span>
         </div>
       </div>
@@ -207,7 +205,7 @@
       <div class="row">
         <span class="label">开机自启</span>
         <div class="chips">
-          <button class="chip" id="btnAuto">开启</button>
+          <button class="switch" id="btnAuto" type="button" role="switch" aria-checked="true"><span class="switch-track"><span class="switch-thumb"></span></span><span class="switch-label">开启</span></button>
         </div>
       </div>
     </section>
@@ -216,7 +214,7 @@
       <div class="row long-label">
         <span class="label">服务端口</span>
         <div class="chips">
-          <button class="chip" id="btnPort" title="双击输入新端口（1024–65535），保存后服务自动切换到新端口">3080</button>
+          <button class="chip" id="btnPort" title="点击输入新端口（1024–65535），保存后服务自动切换到新端口">3080</button>
         </div>
       </div>
       <div class="row" title="检测 Node / pnpm / DSH 并支持一键安装缺失环境">
@@ -240,7 +238,7 @@
       <div class="row">
         <span class="label">恢复默认</span>
         <div class="chips">
-          <button class="btn sm danger" id="btnReset">恢复默认设置</button>
+          <button class="btn sm quiet" id="btnReset">恢复默认设置</button>
         </div>
       </div>
     </section>
@@ -326,8 +324,11 @@
   <!-- 运行环境页面（检测 + 一键安装向导） -->
   <div id="pageEnv" class="page hidden">
     <div class="page-header">
-      <button class="btn sm" id="btnEnvBack" title="返回通用">← 返回通用</button>
-      <span class="page-title">运行环境</span>
+      <nav class="page-crumbs" aria-label="页面路径">
+        <button class="page-crumb" id="btnEnvBack" type="button" title="返回通用">通用</button>
+        <span class="page-crumb-sep" aria-hidden="true">/</span>
+        <span class="page-title" aria-current="page">运行环境</span>
+      </nav>
       <button class="btn sm" id="btnEnvWizard">新手向导</button>
       <button class="btn sm" id="btnEnvCopyDiag">复制诊断信息</button>
       <button class="btn" id="btnEnvRecheck">重新检测</button>
@@ -355,15 +356,15 @@
     </section>
 
     <section class="card">
-      <div class="env-manual">
-        <div class="env-manual-title">手动安装指引（官方方式）</div>
+      <details class="env-manual">
+        <summary class="env-manual-title">手动安装指引（官方方式）</summary>
         <div class="env-manual-body">
-          <p><b>Node.js</b>：到 nodejs.org 下载 LTS 安装包（需 22.19+ 或 24+）。</p>
+          <p><b>Node.js</b>：到 nodejs.org 下载 LTS 安装包（本版本要求 Node.js 26 LTS）。</p>
           <p><b>pnpm</b>：执行 <span class="env-code">npm i -g pnpm@11.8.0</span>；若系统已有 Corepack pnpm，也可执行 <span class="env-code">corepack install -g pnpm@11.8.0</span>。<code>dsh plugin</code> 需要它在 PATH 上。</p>
           <p><b>DeepSeek Harness</b>：安装 Node.js 与 pnpm 后执行 <span class="env-code">npm i -g @deepseek-ai/dsh</span>（国内网络可在末尾加 <span class="env-code">--registry https://registry.npmmirror.com</span>），再执行 <span class="env-code">dsh web</span>；或克隆仓库 <span class="env-code">git clone https://github.com/deepseek-ai/deepseek-harness.git</span> 后 <span class="env-code">pnpm install &amp;&amp; pnpm run build</span>。</p>
           <p>安装完成后回到本页点击"重新检测"。</p>
         </div>
-      </div>
+      </details>
     </section>
   </div>
 
@@ -374,13 +375,12 @@
       <span class="plugin-page-summary" id="pluginSummary">-</span>
     </div>
 
-    <!-- 页面定位：主体是启动器代管的预装插件，另有「Profile 中的其他插件」一组（不归 DSHL 管，只给停用/卸载这种救火动作） -->
-    <div class="plugin-page-intro">
-      <div>
-        <div class="plugin-page-heading">本页 = DSHL 代管的预装插件 + 当前 Profile 里装的其他插件</div>
-        <div class="plugin-page-subtitle">卡片带虚线边框的是「Profile 中的其他插件」：当前 Profile 里确实装了、但不在 DSHL 清单中的包（手动装的，或由 DSH 内的插件市场装的）—— 它们导致服务起不来时，可以从这里停用或卸载。要浏览、安装更多插件，请使用 DSH 窗口内的「插件市场」。</div>
-      </div>
-    </div>
+    <!-- 页面定位：主体是启动器代管的预装插件，另有「Profile 中的其他插件」一组（不归 DSHL 管，只给停用/卸载这种救火动作）。
+         说明默认折叠成一行，避免每次进页都占掉首屏一块版面 -->
+    <details class="plugin-page-intro">
+      <summary class="plugin-page-heading">本页 = DSHL 代管的预装插件 + 当前 Profile 里装的其他插件</summary>
+      <div class="plugin-page-subtitle">卡片带虚线边框的是「Profile 中的其他插件」：当前 Profile 里确实装了、但不在 DSHL 清单中的包（手动装的，或由 DSH 内的插件市场装的）—— 它们导致服务起不来时，可以从这里停用或卸载。要浏览、安装更多插件，请使用 DSH 窗口内的「插件市场」。</div>
+    </details>
 
     <!-- 环境级故障：一批插件同一原因失败时只解释一次（原因 + 受影响插件 + 何时自愈 + 重试失败项） -->
     <div id="pluginEnvBar" class="plugin-env-bar hidden" role="status">
@@ -391,7 +391,7 @@
       </div>
       <div class="plugin-env-actions">
         <button class="btn sm hidden" id="btnPluginEnvGrant" title="为这批「插件版本 + dsh 版本」逐个授权后重新安装">授权并重试</button>
-        <button class="btn sm" id="btnPluginEnvRetry" title="只重试这批失败的插件；装完点顶部「立即重启生效」">重试失败的插件</button>
+        <button class="btn sm" id="btnPluginEnvRetry" title="只重试这批失败的插件；装完点顶部「立即重启」">重试失败的插件</button>
         <button class="btn sm" id="btnPluginEnvDismiss" title="收起这条提示（下一次失败会再次出现）">知道了</button>
       </div>
     </div>
@@ -400,21 +400,21 @@
       <!-- 一行单选：前 4 个按归属标签（读卡片 tags 的 key），后 2 个按安装状态；两者不叠加 -->
       <div class="plugin-filters" id="pluginFilters">
         <button class="chip checked" data-plugin-filter="all">全部</button>
-        <button class="chip" data-plugin-filter="preinstall">DSHL预装</button>
-        <button class="chip" data-plugin-filter="official">Deepseek 官方推荐</button>
+        <button class="chip" data-plugin-filter="preinstall">DSHL 预装</button>
+        <button class="chip" data-plugin-filter="official">DeepSeek 官方推荐</button>
         <button class="chip" data-plugin-filter="other">其他</button>
         <span class="plugin-filter-sep" aria-hidden="true"></span>
         <button class="chip" data-plugin-filter="installed">已安装</button>
         <button class="chip" data-plugin-filter="available">未安装</button>
       </div>
-      <!-- 第一行：筛选按钮（左）+ 操作按钮（贴右）；搜索框独占第二行（见 console.css 的 flex 契约） -->
+      <!-- 单行工具栏：筛选（左）+ 搜索（中，弹性宽度）+ 操作按钮（贴右）；窄窗口自动换行 -->
+      <input class="text-input plugin-search" id="pluginSearch" type="search" placeholder="搜索插件，例如：侧边栏、计费、导入…" />
       <div class="plugin-toolbar-actions">
         <button class="btn" id="btnPluginsSetup" title="修改预装插件的自动补装范围；不会卸载已安装插件">预装插件选择</button>
         <button class="btn hidden" id="btnPluginsQuarantineRestore">恢复禁用前的 Profile</button>
         <button class="btn" id="btnPluginsRefresh" title="重新读取插件状态并检查更新">刷新</button>
         <button class="btn primary" id="btnPluginsUpdate" title="把本页所有可更新的插件更新一遍；全部完成后自动重启一次 DSH 生效">一键更新</button>
       </div>
-      <input class="text-input plugin-search" id="pluginSearch" type="search" placeholder="搜索插件，例如：侧边栏、计费、导入…" />
     </div>
 
     <div id="pluginCards" class="plugin-grid"></div>
@@ -426,8 +426,6 @@
     <div class="page-header">
       <span class="page-title">日志与反馈</span>
       <button class="btn sm" id="btnRecoveryRefresh" title="重新读取服务状态与健康检查点">刷新</button>
-      <button class="btn sm" id="btnLogCopyAll">复制日志</button>
-      <button class="btn sm" id="btnLogClear">清空显示</button>
     </div>
 
     <!-- 插件冲突导致界面未就绪：独立于崩溃/检查点，给出"安全模式"与"恢复 Profile"两条出路 -->
@@ -498,6 +496,10 @@
           <button class="chip" data-log-source="server-out" title="DSH 服务进程的正常输出（含启动地址）">服务输出</button>
         </span>
         <span class="recovery-hint" id="logHint">显示最近 60 行；更早的日志见「打开日志文件夹」</span>
+        <span class="logs-head-actions">
+          <button class="btn sm" id="btnLogCopyAll">复制日志</button>
+          <button class="btn sm" id="btnLogClear" title="只清空当前显示，不删除日志文件">清空显示</button>
+        </span>
       </div>
       <div class="logs-cause hidden" id="logCause">
         <span class="logs-cause-text" id="logCauseText"></span>
@@ -523,7 +525,6 @@
         <span class="recovery-hint">项目入口</span>
         <button class="btn sm" id="btnGithub">GitHub 地址</button>
         <button class="btn sm" id="btnChangelog">更新日志</button>
-        <button class="btn sm" id="btnFeedback">反馈问题</button>
       </div>
     </section>
   </div>

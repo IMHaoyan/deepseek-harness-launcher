@@ -3812,7 +3812,7 @@ async function applyPendingPluginChanges(trigger = 'user') {
   const pending = Config.pluginPendingRestart || { count: 0, names: [], mode: 'restart' }
   const count = pending.count || 0
   if (!count) return { ok: true, applied: false }
-  log('plugins: 应用挂起的插件变更（触发：' + (trigger === 'batch' ? '批量更新收尾' : '用户点「立即重启生效」') + '；挂起 ' + count + ' 项：' + (pending.names || []).join('、') + '）')
+  log('plugins: 应用挂起的插件变更（触发：' + (trigger === 'batch' ? '批量更新收尾' : '用户点「立即重启」') + '；挂起 ' + count + ' 项：' + (pending.names || []).join('、') + '）')
   clearPendingPluginRestart()
   broadcastState()
   const ok = await applyPluginChange('install', '', { name: '', profile: market.PROFILE_NAME, logTag: 'plugins', label: '插件变更' })
@@ -4130,7 +4130,7 @@ const MANAGED_NPM_PLUGINS = [
     icon: '🗂️',
     category: '界面增强',
     repo: 'https://github.com/omdsh-dev/DSH-better-sidebar',
-    official: true, // Deepseek 官方推荐（它是手动安装项，所以只挂这一枚标签）
+    official: true, // DeepSeek 官方推荐（它是手动安装项，所以只挂这一枚标签）
   },
   {
     id: 'codex-ui',
@@ -4245,7 +4245,7 @@ const MANAGED_NPM_PLUGINS = [
     icon: '🧭',
     category: '上下文管理',
     repo: 'https://github.com/bowenliang123/dsh-context',
-    official: true, // Deepseek 官方推荐（手动安装项）
+    official: true, // DeepSeek 官方推荐（手动安装项）
   },
 ]
 
@@ -4267,10 +4267,10 @@ function pluginRepoOf(id) {
 /**
  * 卡片上的归属标签（一枚或多枚，筛选就按 key 算）：
  *   preinstall —— DSHL 预装集合：注册表声明 autoInstall 的那批 + 插件市场 + 手机连接。
- *   official   —— Deepseek 官方推荐：注册表里声明 official 的那几个（插件市场也在内）。
+ *   official   —— DeepSeek 官方推荐：注册表里声明 official 的那几个（插件市场也在内）。
  * key 是筛选依据、label 只给人看：用户把某个预装插件的自动安装关掉后，label 换成中性的状态说明
  * （已关闭自动安装 / 不自动安装 / payload 不可用 / 已关闭），但它**仍然算预装集合成员** ——
- * 否则一次关闭就把它从「DSHL预装」里筛没了，与「按注册表意图分组」这套口径对不上。
+ * 否则一次关闭就把它从「DSHL 预装」里筛没了，与「按注册表意图分组」这套口径对不上。
  */
 function pluginTagsOf(opts) {
   const o = opts || {}
@@ -4278,7 +4278,7 @@ function pluginTagsOf(opts) {
   if (o.preset) {
     out.push({
       key: 'preinstall',
-      label: o.autoInstall ? 'DSHL预装' : String(o.offLabel || '已关闭自动安装'),
+      label: o.autoInstall ? 'DSHL 预装' : String(o.offLabel || '已关闭自动安装'),
       tone: o.autoInstall ? 'preinstall' : 'muted',
     })
   }
@@ -4297,7 +4297,7 @@ const npmVersionAttemptAt = new Map()
 
 // 「一键安装所有预装插件」进度：主进程持状态、前台只读，窗口重开也能接上进度显示。
 let pluginInstallAllRunning = false
-// 这一批在做什么：'install'（一键安装 —— 装完把重启留给用户点「立即重启生效」）
+// 这一批在做什么：'install'（一键安装 —— 装完把重启留给用户点「立即重启」）
 // 或 'update'（一键更新 —— 全部更新完由流程自己重启一次，见 updateAllManagedPlugins）。
 // 两个入口共用同一把锁和同一份进度，所以页面上两个按钮不会各跑各的、也不会同时改写同一份 profile。
 let pluginBatchKind = ''
@@ -5198,7 +5198,7 @@ async function retryPluginEnvFailures() {
  * 「授权并重试」：把提示条里那批被版本门禁拒绝的插件逐个走一遍「授权 → 安装」。
  * 授权粒度是 包@版本（dsh 的账本是这么记的），所以是逐个来，不是一次放行一片；
  * 授权动作本身交给 dsh 的 allow-version（见 grantVersionExemptionFor），DSHL 不碰 compatibility.json。
- * 与「重试失败的插件」同款：全程 defer，装完由用户点顶部「立即重启生效」。
+ * 与「重试失败的插件」同款：全程 defer，装完由用户点顶部「立即重启」。
  */
 async function grantAndRetryPluginEnvFailures() {
   const items = (pluginEnvIssue && pluginEnvIssue.grants) || []
@@ -5432,7 +5432,7 @@ async function installAllManagedPlugins() {
     // 结果回执：失败原因优先；否则说清装了几个 / 都已装好 / 缺的都需先授权
     const batchMessage = stopFailed
       || (failed.length ? failed.length + ' 个插件安装失败：' + failed.join('；')
-        : (installed > 0 ? '已安装 ' + installed + ' 个插件，点顶部「立即重启生效」后启用'
+        : (installed > 0 ? '已安装 ' + installed + ' 个插件，点顶部「立即重启」后启用'
           : (gatedNames.length ? gatedNames.length + ' 个缺失的预装插件需先授权，请在卡片上点「授权并安装」'
             : '所有预装插件都已安装')))
     pluginBatchResult = { at: Date.now(), kind: 'install', ok: !stopFailed && failed.length === 0, message: batchMessage }
@@ -5443,7 +5443,7 @@ async function installAllManagedPlugins() {
     : ''
   if (stopFailed) return { ok: false, error: stopFailed, installed, skipped, skippedGated: gatedNames.length }
   if (installed > 0) {
-    notify('DeepSeek Harness', '已安装 ' + installed + ' 个插件，点控制台顶部的「立即重启生效」后启用'
+    notify('DeepSeek Harness', '已安装 ' + installed + ' 个插件，点控制台顶部的「立即重启」后启用'
       + (blocked ? '；' + blocked : ''), undefined, 'recovery')
   }
   if (failed.length) return { ok: false, error: [failed.join('；'), blocked].filter(Boolean).join('；'), installed, skipped, failed: failed.length, skippedGated: gatedNames.length }
@@ -5469,7 +5469,7 @@ function outdatedManagedPluginTargets() {
 /**
  * 「一键更新」：把所有**可更新**的插件更新一遍 —— 全程只停一次服务、中途不重启，
  * **全部完成后统一重启一次** DSH 生效（这是它与「一键安装」的唯一区别：后者把重启留给用户点）。
- * 目标清单来自 buildPluginCatalog 的 outdated，与卡片上写着「可更新到 vX」的那批永远同一份，
+ * 目标清单来自 buildPluginCatalog 的 outdated，与卡片上写着「更新到 vX」的那批永远同一份，
  * 所以按钮不会去动一张没标可更新的卡片。
  */
 async function updateAllManagedPlugins() {
@@ -6078,7 +6078,7 @@ async function grantVersionExemptionFor(npmName) {
 
 /**
  * 安装/卸载/更新推荐插件（调用方负责先停服务）。
- * opts.defer=true 时只改 profile、不重启，交给批量流程攒着等用户点「立即重启生效」。
+ * opts.defer=true 时只改 profile、不重启，交给批量流程攒着等用户点「立即重启」。
  */
 async function runNpmPluginAction(descriptor, action, opts = {}) {
   const beforeRows = pluginSwitch.rowIdsForPackage(descriptor.npm)
@@ -6524,7 +6524,7 @@ function buildPluginCatalog(marketState, notes) {
       autoInstall: (!Config.pluginMarketDeclined && pluginSetupSelected('dshmarket') && Config.pluginSetupChoice !== 'skip' && Config.pluginSetupChoice !== 'pending'),
       tags: pluginTagsOf({
         preset: true, // 随启动器代装
-        official: true, // Deepseek 官方推荐
+        official: true, // DeepSeek 官方推荐
         autoInstall: (!Config.pluginMarketDeclined && pluginSetupSelected('dshmarket') && Config.pluginSetupChoice !== 'skip' && Config.pluginSetupChoice !== 'pending'),
         offLabel: '不自动安装',
       }),
@@ -9991,7 +9991,7 @@ async function runSelfTest() {
     if (!consoleWc) { selftestPrint('FAILED: console view not created'); app.exit(2); return }
     const title = await consoleWc.executeJavaScript('document.title')
     const consoleOk = await consoleWc.executeJavaScript(
-      "typeof window.dshBridge !== 'undefined' && window._lastZoom !== undefined && typeof window._running === 'boolean' && document.getElementById('consoleNav') !== null && document.getElementById('consoleContent') !== null && document.getElementById('navGeneral') !== null && document.getElementById('navPlugins') !== null && document.getElementById('pagePlugins') !== null && document.getElementById('pluginCards') !== null && document.getElementById('btnPluginEnvGrant') !== null && document.getElementById('navLog') !== null && document.getElementById('btnEnvBack') !== null && document.getElementById('btnOpenEnv') !== null && document.getElementById('btnRecoveryStart') !== null && document.getElementById('btnRecoveryRestart') !== null && document.getElementById('btnRecoveryStop') !== null && document.getElementById('btnRecoveryDiag') !== null && document.getElementById('btnRecoveryDiagDir') !== null && document.getElementById('btnOpenLogsDir') !== null && document.getElementById('recoverySlots') !== null && document.getElementById('logFull') !== null && document.getElementById('logSources') !== null && document.getElementById('logCause') !== null && document.getElementById('logCauseText') !== null && document.getElementById('btnLogCauseJump') !== null && document.getElementById('btnGithub') !== null && document.getElementById('btnChangelog') !== null && document.getElementById('pendingRestartBar') !== null && document.getElementById('btnApplyRestart') !== null && document.getElementById('btnConsoleReturn') !== null && document.getElementById('btnPort') !== null && document.getElementById('feedbackContact') !== null && document.getElementById('btnFeedback') !== null && document.getElementById('btnUpdateNow') !== null && document.getElementById('btnWizardStart') !== null && document.getElementById('wizardPercent') !== null && document.getElementById('btnWizardRetry') !== null && document.getElementById('btnDshUpdateNow') !== null && document.getElementById('launcherVersion') !== null && document.getElementById('dshVersion') !== null && document.getElementById('dshChannelChips') !== null && document.querySelector('#btnZoom .zoom-slider') !== null && document.querySelector('#btnZoom .zoom-value') !== null && document.querySelector('#btnZoom .zoom-reset') !== null && document.querySelector('#btnWebZoom .zoom-slider') !== null && document.querySelector('#btnWebZoom .zoom-value') !== null && document.querySelector('#btnWebZoom .zoom-reset') !== null && document.getElementById('btnReset') !== null ? 'console-ok' : 'console-missing'",
+      "typeof window.dshBridge !== 'undefined' && window._lastZoom !== undefined && typeof window._running === 'boolean' && document.getElementById('consoleNav') !== null && document.getElementById('consoleContent') !== null && document.getElementById('navGeneral') !== null && document.getElementById('navPlugins') !== null && document.getElementById('pagePlugins') !== null && document.getElementById('pluginCards') !== null && document.getElementById('btnPluginEnvGrant') !== null && document.getElementById('navLog') !== null && document.getElementById('btnEnvBack') !== null && document.getElementById('btnOpenEnv') !== null && document.getElementById('btnRecoveryStart') !== null && document.getElementById('btnRecoveryRestart') !== null && document.getElementById('btnRecoveryStop') !== null && document.getElementById('btnRecoveryDiag') !== null && document.getElementById('btnRecoveryDiagDir') !== null && document.getElementById('btnOpenLogsDir') !== null && document.getElementById('recoverySlots') !== null && document.getElementById('logFull') !== null && document.getElementById('logSources') !== null && document.getElementById('logCause') !== null && document.getElementById('logCauseText') !== null && document.getElementById('btnLogCauseJump') !== null && document.getElementById('btnGithub') !== null && document.getElementById('btnChangelog') !== null && document.getElementById('pendingRestartBar') !== null && document.getElementById('btnApplyRestart') !== null && document.getElementById('btnConsoleReturn') !== null && document.getElementById('btnPort') !== null && document.getElementById('feedbackContact') !== null && document.getElementById('btnUpdateNow') !== null && document.getElementById('btnWizardStart') !== null && document.getElementById('wizardPercent') !== null && document.getElementById('btnWizardRetry') !== null && document.getElementById('btnDshUpdateNow') !== null && document.getElementById('launcherVersion') !== null && document.getElementById('dshVersion') !== null && document.getElementById('dshChannelChips') !== null && document.querySelector('#btnZoom .zoom-slider') !== null && document.querySelector('#btnZoom .zoom-value') !== null && document.querySelector('#btnZoom .zoom-reset') !== null && document.querySelector('#btnWebZoom .zoom-slider') !== null && document.querySelector('#btnWebZoom .zoom-value') !== null && document.querySelector('#btnWebZoom .zoom-reset') !== null && document.getElementById('btnReset') !== null ? 'console-ok' : 'console-missing'",
     )
     selftestPrint(`CONSOLE OK: ${title} | ${consoleOk}`)
     if (consoleOk !== 'console-ok') { selftestPrint('FAILED: console DOM incomplete'); app.exit(2); return }

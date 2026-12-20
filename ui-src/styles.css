@@ -2,7 +2,7 @@
    亮色默认（data-theme="light"）；[data-theme="dark"] 与 system+系统暗色共用暗色令牌。
    分层：canvas(--bg) / surface(--surface) / card(--card) / inset(--inset)；
    文本只保留三级（primary / secondary / tertiary），边框统一 1px 发丝线。
-   品牌色只用于「可执行的主操作」与焦点环，选中态用中性近黑，保持 DSH 的克制观感。 */
+   品牌色用于主操作与选中态胶囊（chips/开关）及焦点环；侧栏导航选中用中性灰底 + 品牌色文字。 */
 :root {
   color-scheme: light;
   /* 令牌 = DSH design-platform.css 的 alias/static 原值（来源：.analysis/dsh-style-tokens.md） */
@@ -85,7 +85,7 @@
   --border: #FFFFFF1F;
   --border-mid: #FFFFFF29;
   --border-strong: #FFF3;
-  --border-soft: #FFFFFF0F;
+  --border-soft: #FFFFFF17;
   --text-primary: #F9FAFB;
   --text-secondary: #CFD3D6;
   --text-tertiary: #ADB2B8;
@@ -140,7 +140,7 @@
     --border: #FFFFFF1F;
     --border-mid: #FFFFFF29;
     --border-strong: #FFF3;
-    --border-soft: #FFFFFF0F;
+    --border-soft: #FFFFFF17;
     --text-primary: #F9FAFB;
     --text-secondary: #CFD3D6;
     --text-tertiary: #ADB2B8;
@@ -547,6 +547,10 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 .btn.danger { color: var(--danger-text); }
 .btn.danger:hover { background: var(--danger-tint); }
 
+/* 低强调文本按钮：灰黑文字，hover 提亮（对齐缩放行「恢复默认」的观感） */
+.btn.quiet { color: var(--text-secondary); }
+.btn.quiet:hover { color: var(--text-primary); }
+
 /* 更新就绪：绿色按钮（设置页"更新到 vX"） */
 .btn.update-ready {
   background: var(--success);
@@ -617,9 +621,19 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 /* 版本行（并入运行状态卡）：与其余行共用 .row 的 48px 行高/12px 间距，更新按钮同行、不换行 */
 .version-row .btn { flex: none; }
 
-/* 悬停"检查更新"按钮：鼠标移入版本行才显示；有可用更新时由 JS 隐藏（避免与"更新到 vX"并存） */
-.version-row .check-now { display: none; }
-.version-row:hover .check-now { display: inline-flex; }
+/* 版本行"检查更新"按钮常驻（低对比次按钮）：不再依赖 hover，键盘也能 Tab 到；
+   有可用更新时由 JS 隐藏（避免与"更新到 vX"并存） */
+.version-row .btn.check-now {
+  display: inline-flex;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.version-row .btn.check-now:hover { color: var(--text-primary); border-color: var(--border); background: var(--ghost-hover); }
 
 /* 版本行内联检查结果（已是最新/检查中/发现新版本/失败） */
 .version-hint {
@@ -641,6 +655,8 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   color: var(--text-tertiary);
   white-space: nowrap;
 }
+
+.desktop-shell-hint:empty { display: none; }
 
 .version-target {
   flex: none;
@@ -665,7 +681,7 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   line-height: 20px;
 }
 
-/* ---------- 胶囊选择器（chips，h30；选中 = 中性近黑填充） ---------- */
+/* ---------- 胶囊选择器（chips，h30；选中 = 品牌蓝填充） ---------- */
 
 .chips {
   display: flex;
@@ -694,11 +710,61 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 .chip:hover { background: var(--ghost-hover); color: var(--text-primary); border-color: var(--border); }
 .chip.checked {
   background: var(--primary-fill);
-  border-color: transparent;
   color: var(--primary-fore);
+  border-color: transparent;
   font-weight: 500;
 }
-.chip.checked:hover { background: var(--primary-hover); color: var(--primary-fore); }
+.chip.checked:hover { background: var(--primary-hover); color: var(--primary-fore); border-color: transparent; }
+/* 多选组的选中项加 ✓，与单选组（标题栏颜色 / 更新渠道 / 日志来源）区分开 */
+.chip.multi.checked::before { content: '✓'; margin-right: 4px; font-size: 11px; line-height: 1; }
+
+/* ---------- 拨杆开关（button 型，布尔设置项） ---------- */
+/* 布尔项用拨杆而不是整块填色胶囊：语义一眼可辨，也不和主操作抢品牌蓝。 */
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 2px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.switch:hover { color: var(--text-primary); }
+.switch:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.switch-track {
+  position: relative;
+  display: block;
+  width: 36px;
+  height: 20px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  transition: background-color 120ms ease;
+}
+.switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(15, 17, 21, 0.25);
+  transition: transform 120ms ease;
+}
+.switch.checked .switch-track { background: var(--brand); }
+.switch.checked .switch-thumb { transform: translateX(16px); }
+.switch.checked .switch-label { color: var(--text-primary); }
+[data-theme="dark"] .switch-thumb { background: #ADB2B8; }
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .switch-thumb { background: #ADB2B8; }
+}
 
 /* ---------- 缩放滑块（5% 一档 + 可编辑百分比框） ---------- */
 
@@ -942,6 +1008,7 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 .env-badge-ok { background: var(--success-tint); color: var(--success-text); }
 .env-badge-warn { background: var(--warning-tint); color: var(--warning-text); }
 .env-badge-bad { background: var(--danger-tint); color: var(--danger-text); }
+.env-badge-optional { background: var(--inset); color: var(--text-secondary); }
 
 .env-card-name {
   font-size: 14px;
@@ -1083,13 +1150,28 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   -webkit-user-select: text;
 }
 
-/* 手动安装指引 */
+/* 手动安装指引：默认折叠一行，需要时展开（同插件页说明条口径） */
 .env-manual-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
   font-size: 13.5px;
   font-weight: 600;
   line-height: 20px;
-  margin-bottom: 8px;
+  cursor: pointer;
+  list-style: none;
 }
+.env-manual-title::-webkit-details-marker { display: none; }
+.env-manual-title::after {
+  content: '展开';
+  margin-left: auto;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 400;
+}
+.env-manual[open] .env-manual-title { margin-bottom: 8px; }
+.env-manual[open] .env-manual-title::after { content: '收起'; }
 
 .env-manual-body {
   font-size: 12px;
