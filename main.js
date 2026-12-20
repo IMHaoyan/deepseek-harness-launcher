@@ -6938,6 +6938,8 @@ function updateStateSnapshot() {
   try { launcher = JSON.parse(updater.getState() || '{}') } catch { /* noop */ }
   try { dsh = dshUpdater.getState() || {} } catch { /* noop */ }
   return {
+    // 与控制台/说明页同一口径：更新窗口内容区跟随最近解析出的 DSH 明暗，不回落系统配色
+    theme: dshResolvedTheme(),
     launcher: {
       current: launcher.current || app.getVersion(),
       latest: launcher.latest || '',
@@ -6987,6 +6989,7 @@ function showUpdateWindow() {
       htmlPath: path.join(WWWROOT, 'update.html'),
       preloadPath: path.join(__dirname, 'preload.js'),
       icon: path.join(ASSETS_DIR, 'ds.ico'),
+      initialTheme: dshResolvedTheme(),
       onError: (err) => log('update window: ' + ((err && err.message) || String(err))),
       // 更新窗口是独立 BrowserWindow：聚焦它同样算"用户已经看到提醒"
       onWebContents: (_wc, win) => { win.on('focus', () => stopFlash()) },
@@ -9258,7 +9261,10 @@ function registerIpc() {
         lastDshSidebarWidthCss = cleaned.sidebarWidth
       }
       pushDshThemeTokensToShell()
-      if (dshResolvedTheme() !== prevTheme) webPushState()
+      if (dshResolvedTheme() !== prevTheme) {
+        webPushState()
+        pushUpdateState() // 更新窗口开着时也切到新的明暗
+      }
       // 控制台页面跟随 DSH 明暗/侧栏宽度：只有控制台可见时才推完整 state（拖动 DSH 侧栏每帧都会变化，
       // 隐藏时别触发全量 stateJson/插件清单重建；下次打开控制台 showConsole 会广播最新状态）。
       if (consoleIsOpen() && (dshResolvedTheme() !== prevTheme || consoleNavWidthPx() !== prevNavWidth)) broadcastState()

@@ -21,6 +21,7 @@ function createUpdateWindow(opts) {
   const htmlPath = options.htmlPath
   const preloadPath = options.preloadPath
   const icon = options.icon
+  const initialTheme = options.initialTheme === 'dark' ? 'dark' : 'light'
   const onError = typeof options.onError === 'function' ? options.onError : null
   const onClosed = typeof options.onClosed === 'function' ? options.onClosed : null
   const onWebContents = typeof options.onWebContents === 'function' ? options.onWebContents : null
@@ -45,7 +46,7 @@ function createUpdateWindow(opts) {
       minHeight: MIN_H,
       show: false, // 先隐藏，等 ready-to-show 再显示，避免白屏闪一下
       autoHideMenuBar: true,
-      backgroundColor: '#F9FAFB',
+      backgroundColor: initialTheme === 'dark' ? '#1B1B1C' : '#F9FAFB',
       title: 'DSHL 更新',
       icon: icon || undefined,
       webPreferences: {
@@ -83,7 +84,7 @@ function createUpdateWindow(opts) {
       if (onError) onError(new Error(`update window load failed: ${code} ${desc} ${url}`))
     })
 
-    wc.loadFile(htmlPath).catch((err) => {
+    wc.loadFile(htmlPath, { query: { theme: initialTheme } }).catch((err) => {
       if (onError) onError(err)
     })
 

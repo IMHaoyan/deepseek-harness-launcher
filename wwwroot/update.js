@@ -31,13 +31,14 @@ async function cmd(name, value) {
 }
 const cmdUpd = cmd
 
-// ---------- 主题：跟随系统（窗口不带主题设置，控制台的主题开关也不影响这里） ----------
+// ---------- 主题：跟随 DSH / 控制台解析出的明暗（主进程经 ?theme= 与状态推送下发） ----------
+// 不能回落 prefers-color-scheme：Windows 深色 + DSH 浅色时，更新窗口会和主窗口底色脱节。
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light')
+}
 try {
-  const mq = window.matchMedia('(prefers-color-scheme: dark)')
-  const applyTheme = () => { document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light') }
-  applyTheme()
-  mq.addEventListener('change', applyTheme)
-} catch { /* 老版 Electron 忽略 */ }
+  applyTheme(new URLSearchParams(location.search).get('theme'))
+} catch { applyTheme('light') }
 
 // ---------- 版本行 ----------
 
@@ -362,6 +363,7 @@ function renderOrderHint(state) {
 }
 
 function renderAll(state) {
+  if (state && (state.theme === 'light' || state.theme === 'dark')) applyTheme(state.theme)
   renderLauncher(state.launcher)
   renderDsh(state.dsh)
   renderOrderHint(state)
@@ -579,6 +581,7 @@ void (async () => {
     const full = await cmd('getState')
     const env = (full && full.env) || {}
     renderAll({
+      theme: full && full.theme,
       launcher: launcher || {},
       dsh: Object.assign({}, (full && full.dshUpdate) || {}, {
         current: (env.dsh && env.dsh.version) || '',

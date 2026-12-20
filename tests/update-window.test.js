@@ -262,6 +262,18 @@ test('更新窗口的窗口模块与打包清单', () => {
   assert.ok(pkg.build.files.includes('wwwroot/**/*'), 'wwwroot（含 update.html）必须进打包清单')
 })
 
+test('更新窗口主题跟随 DSH 解析结果（不回落系统 prefers-color-scheme）', () => {
+  assert.doesNotMatch(js, /matchMedia\('\(prefers-color-scheme: dark\)'\)/, '更新窗口不能自己按系统配色选择明暗')
+  assert.match(js, /function applyTheme\(theme\)/, '更新窗口要有 data-theme 应用函数')
+  assert.match(js, /new URLSearchParams\(location\.search\)\.get\('theme'\)/, '首帧从 ?theme= 读取主题，避免亮暗闪一帧')
+  assert.match(js, /state\.theme === 'light' \|\| state\.theme === 'dark'/, '状态推送里的主题变化要实时应用')
+  assert.match(mainJs, /theme: dshResolvedTheme\(\),\s*\n\s*launcher: \{/, 'updateStateSnapshot 要带 dshResolvedTheme() 的明暗')
+  assert.match(mainJs, /initialTheme: dshResolvedTheme\(\)/, '创建更新窗口时把当前解析出的明暗传进去')
+  assert.match(winModule, /loadFile\(htmlPath, \{ query: \{ theme: initialTheme \} \}\)/, '首帧通过 loadFile query 传主题')
+  assert.match(winModule, /initialTheme === 'dark' \? '#1B1B1C' : '#F9FAFB'/, '窗口底色按初始明暗选择，避免白/黑闪底')
+  assert.match(mainJs, /if \(dshResolvedTheme\(\) !== prevTheme\) \{\s*\n\s*webPushState\(\)\s*\n\s*pushUpdateState\(\)/, 'DSH 明暗变化时同步刷新已打开的更新窗口')
+})
+
 test('构建脚本自动发现页面文件（新增页面不必改三处清单）', () => {
   const build = read('tools/build-assets.mjs')
   const dev = read('tools/dev.mjs')
