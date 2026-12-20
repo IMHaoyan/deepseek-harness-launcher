@@ -60,14 +60,23 @@ function makeZoomWidget(id, min, max, cmdName, resetCmdName) {
   if (!slider || !valueEl) return { setFromState() {} };
 
   let value = 100;
+  let defaultValue = null;
   let editing = false;
   const clamp5 = (v) => Math.min(max, Math.max(min, Math.round(v / 5) * 5));
+  const renderReset = () => {
+    // 「恢复默认」只在当前值与系统默认不一致时显示；用 is-hidden（visibility）占位，
+    // 拖动滑块经过默认值时轨道宽度不跳，拇指始终跟着鼠标。
+    if (!resetEl) return;
+    const show = defaultValue !== null && value !== defaultValue;
+    resetEl.classList.toggle('is-hidden', !show);
+  };
   const render = () => {
     // <input type=range step=5> 会把 104 这类状态值吸附成 105：状态值不是 5 的倍数时临时 step=1，
     // 让滑块位置与实际缩放/文本一致；用户一拖动/输入仍按 apply 里的 5% 档吸附。
     slider.step = (Number.isInteger(value) && value % 5 !== 0) ? '1' : '5';
     slider.value = String(value);
     if (!editing) valueEl.value = value + '%';
+    renderReset();
   };
   const apply = (v, force) => {
     const next = clamp5(Number(v));
@@ -109,19 +118,19 @@ function makeZoomWidget(id, min, max, cmdName, resetCmdName) {
   if (resetEl) resetEl.addEventListener('click', () => { editing = false; cmd(resetCmdName); });
 
   return {
-    setFromState(v) {
+    setFromState(v, defaultV) {
       if (editing) return;
       // 状态值原样显示：不再按 5% 档取整（默认 104% 曾被显示成 105%，与实际 zoom 对不上）
       const n = Number(v);
       if (Number.isFinite(n)) value = n;
+      const d = Number(defaultV);
+      if (Number.isFinite(d)) defaultValue = d;
       render();
     },
   };
 }
-const zoomWidgets = {
-  launcher: makeZoomWidget('btnZoom', 50, 200, 'setZoom', 'resetZoom'),
-  web: makeZoomWidget('btnWebZoom', 50, 300, 'setWebZoom', 'resetWebZoom'),
-};
+// 界面缩放：控制台与 DSH 对话页共用同一个比例；「恢复默认」仅在偏离系统默认时显示
+const uiZoomWidget = makeZoomWidget('btnUiZoom', 50, 200, 'setUiZoom', 'resetUiZoom');
 
 // ---------- 服务端口控件：单击变输入框（1024–65535），保存后服务自动切换端口 ----------
 function initPortWidget() {
@@ -609,13 +618,12 @@ function render(state) {
     }
   }
 
-  // 缩放微调按钮（拖动/双击输入；值变化时应用）
-  zoomWidgets.launcher.setFromState(state.zoom);
+  // 界面缩放微调按钮（拖动/双击输入；值变化时应用；同时作用于控制台与 DSH 页）
+  uiZoomWidget.setFromState(state.zoom, state.zoomDefault);
   if (window._lastZoom !== state.zoom) {
     window._lastZoom = state.zoom;
     applyZoom(state.cssZoom ?? state.zoom);
   }
-  zoomWidgets.web.setFromState(state.webZoom ?? 100);
   portCtl.setFromState(state.port || 3080);
 
   // 控制台自身明暗跟随 DSH 解析结果（state.theme = light/dark，拿不到时为 system 跟随系统）

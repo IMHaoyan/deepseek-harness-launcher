@@ -43,7 +43,7 @@ test('标签视图里只有说明页白名单放行，其余（改端口/关窗�
     'browser:tabNew', 'browser:tabClose', 'browser:splitToggle', 'browser:splitRatio',
     'browser:closePane', 'browser:swapPanes', 'browser:paneToTab', 'browser:winClose',
     'browser:winMax', 'browser:winMin', 'browserInit',
-    'stop', 'start', 'setPort', 'setZoom', 'resetDefaults', 'envInstall',
+    'stop', 'start', 'setPort', 'setUiZoom', 'resetDefaults', 'envInstall',
   ]) {
     assert.equal(trust.decideCommand(tab(AUTH_PAGE), LOADING_URL, name), 'deny', `说明页也不得放行 ${name}`)
   }

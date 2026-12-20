@@ -259,8 +259,8 @@ test('sidebarWidth 要按 webZoom 换算成窗口壳 CSS px（截图里 280×120
   assert.equal(JSON.parse(at120({ tokens: {}, sidebarWidth: 56 })).sidebarWidth, 67.2, '小数保留：56×1.2=67.2')
   assert.equal(JSON.parse(at120({ tokens: {}, sidebarWidth: 280, sidebarBorderWidth: 0.5 })).sidebarBorderWidth, 0.6, 'border 宽度也要乘 webZoom')
   assert.equal(JSON.parse(fn({ webZoom: 100 })({ tokens: {}, sidebarWidth: 280 })).sidebarWidth, 280)
-  assert.match(main, /Config\.webZoom = z\n\s+pushDshThemeTokensToShell\(\)/, '改 webZoom 后要按新比例重发侧栏边界')
-  assert.match(main, /Config\.webZoom = Math\.round\(next \* 100\)\n\s+pushDshThemeTokensToShell\(\)/, 'Ctrl+滚轮缩放后也要重发')
+  assert.match(main, /function applyUiZoom\(z, overlayWc\) \{[\s\S]{0,900}?Config\.webZoom = pct\n\s+pushDshThemeTokensToShell\(\)/, '界面缩放后要按新比例重发侧栏边界')
+  assert.match(main, /wc\.on\('zoom-changed'[\s\S]{0,400}?applyUiZoom\(Math\.round\(next \* 100\), wc\)/, 'Ctrl+滚轮缩放也走统一界面缩放（复用同一条重发链路）')
 })
 
 test('侧栏收起时：刷新/重启收成一个「⋯」，点开后在收起侧栏右侧展开（静态接线）', () => {
@@ -444,14 +444,13 @@ test('标题栏功能按钮按 DSH 官方 sm 比例（28px 高 + 8px 圆角、�
   assert.match(shellJs, /'--dshl-radius-md': '--dsw-radius-md'/)
 })
 
-test('标题栏高度与控件随当前页面缩放同步：DSH 用 webZoom、控制台用 consoleZoom（120% → 48px）', () => {
+test('标题栏高度与控件随界面缩放同步：DSH 用 webZoom、控制台用 consoleZoom（同值，120% → 48px）', () => {
   assert.match(main, /function webTitlebarHeight\(\) \{[\s\S]{0,200}?consoleIsOpen\(\) \? Config\.consoleZoom : Config\.webZoom/, '可见侧缩放决定标题栏高度：DSH=webZoom / 控制台=consoleZoom')
   assert.match(main, /const top = webTitlebarHeight\(\)/, 'webLayout 的页面视图顶部偏移要用缩放后的标题栏高度')
-  assert.match(main, /Config\.webZoom = Math\.round\(next \* 100\)\n\s+pushDshThemeTokensToShell\(\)[^\n]*\n\s+webLayout\(\)/, 'Ctrl+滚轮缩放后要重排（标题栏变高/变矮）')
-  assert.match(main, /Config\.webZoom = z\n\s+pushDshThemeTokensToShell\(\) \/\/[^\n]*\n\s+let first = null[\s\S]{0,500}?webLayout\(\)/, 'setWebZoom 后要重排')
-  assert.match(main, /case 'setZoom':[\s\S]{0,500}?webLayout\(\) \/\/ 控制台可见时标题栏高度/, '控制台缩放后要重排')
-  assert.match(main, /case 'resetZoom':[\s\S]{0,200}?webLayout\(\)/, '控制台恢复默认缩放后要重排')
-  assert.match(main, /case 'resetWebZoom':[\s\S]{0,600}?webLayout\(\)/, '对话界面恢复默认缩放后要重排')
+  assert.match(main, /wc\.on\('zoom-changed'[\s\S]{0,400}?applyUiZoom\(Math\.round\(next \* 100\), wc\)/, 'Ctrl+滚轮缩放走统一界面缩放')
+  assert.match(main, /function applyUiZoom\(z, overlayWc\) \{[\s\S]{0,900}?webLayout\(\)/, '界面缩放后要重排（标题栏变高/变矮）')
+  assert.match(main, /case 'setUiZoom':[\s\S]{0,300}?applyUiZoom\(z\)[\s\S]{0,80}?broadcastState\(\)/, '设置界面缩放后要重排并广播')
+  assert.match(main, /case 'resetUiZoom':[\s\S]{0,200}?applyUiZoom\(defaultWebZoomPct\(\)\)[\s\S]{0,80}?broadcastState\(\)/, '界面缩放恢复默认后要重排并广播')
   assert.match(shellJs, /function applyTitlebarScale\(s\) \{[\s\S]{0,500}?consoleOpen[\s\S]{0,200}?cssZoom \?\? s\.zoom[\s\S]{0,120}?s\.webZoom/, '壳侧按 state 里的当前可见侧缩放写 --dshl-ui-scale')
   assert.match(shellJs, /applyTitlebarScale\(s\)[\s\S]{0,400}?body\.classList\.add\('ready'\)/, '状态推送到达时同步缩放')
   assert.match(main, /consoleOpen: consoleIsOpen\(\),[\s\S]{0,200}?zoom: Config\.consoleZoom,[\s\S]{0,80}?webZoom: Config\.webZoom,/, '窗口壳状态推送要带 consoleOpen / 缩放字段（否则壳拿不到比例）')

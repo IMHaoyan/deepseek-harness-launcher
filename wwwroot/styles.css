@@ -859,6 +859,12 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   color: var(--text-primary);
 }
 
+/* 「恢复默认」仅在非默认时显示：用 visibility 隐藏并保留占位，避免拖动滑块经过默认值时轨道宽度跳变 */
+.zoom-reset.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* ---------- 页面切换 ---------- */
 
 /* 通用隐藏：任何带 hidden 类的元素都不显示。 */

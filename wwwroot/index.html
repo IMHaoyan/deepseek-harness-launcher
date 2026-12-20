@@ -163,21 +163,13 @@
     <div class="settings-groups">
     <section class="card settings-group">
       <div class="group-title">界面与使用</div>
-      <!-- 控制台缩放：Chromium 已负责系统 DPI，这里只保存用户自己的缩放偏好 -->
+      <!-- 界面缩放：同一比例同时作用于控制台与 DSH 对话页；Chromium 已负责系统 DPI，这里只保存用户自己的缩放偏好 -->
       <div class="row">
-        <span class="label">控制台缩放</span>
-        <div class="zoom-control" id="btnZoom">
-          <input class="zoom-slider" type="range" min="50" max="200" step="5" value="100" aria-label="控制台缩放">
-          <input class="zoom-value" type="text" inputmode="numeric" value="100%" aria-label="控制台缩放比例">
-          <button class="zoom-reset" id="btnZoomReset" type="button" title="恢复系统默认缩放">恢复默认</button>
-        </div>
-      </div>
-      <div class="row">
-        <span class="label">对话界面缩放</span>
-        <div class="zoom-control" id="btnWebZoom">
-          <input class="zoom-slider" type="range" min="50" max="300" step="5" value="100" aria-label="对话界面缩放">
-          <input class="zoom-value" type="text" inputmode="numeric" value="100%" aria-label="对话界面缩放比例">
-          <button class="zoom-reset" id="btnWebZoomReset" type="button" title="恢复系统默认缩放">恢复默认</button>
+        <span class="label">界面缩放</span>
+        <div class="zoom-control" id="btnUiZoom">
+          <input class="zoom-slider" type="range" min="50" max="200" step="5" value="100" aria-label="界面缩放">
+          <input class="zoom-value" type="text" inputmode="numeric" value="100%" aria-label="界面缩放比例">
+          <button class="zoom-reset is-hidden" id="btnUiZoomReset" type="button" title="恢复系统默认缩放">恢复默认</button>
         </div>
       </div>
       <div class="row" title="标题栏（刷新/重启、控制台、最小化/最大化/关闭所在的那一行）的颜色：跟随 DSH 时随当前 DSH/控制台主题实时切换；亮色/暗色为手动固定。">

@@ -144,8 +144,7 @@ const Config = { consoleZoom: 100, webZoom: 100, titlebarColor: 'dsh', lastDshTh
 Config.usageStatsUrl = USAGE_STATS_URL
 let firstRun = false
 let harnessRoot = ''
-let consoleZoomLoaded = false // 控制台缩放是否来自用户持久化设置
-let webZoomLoaded = false // 对话界面缩放是否来自用户持久化设置（未设置过才跟随系统默认）
+let uiZoomLoaded = false // 界面缩放是否来自用户持久化设置（未设置过才跟随系统默认）
 
 // 桌面快捷键模式的「激活闸门」：开关打开 ≠ 本次已启用。只有桥就绪 + 登录辅助已被当前服务加载，
 // 才允许 preload 写 data-platform / dshDesktop（否则切 desktop 会让登录退化成"复制链接"）。
@@ -609,11 +608,18 @@ function applyConfigJson(cfg) {
   if (cfg.lastDshTheme === 'light' || cfg.lastDshTheme === 'dark') Config.lastDshTheme = cfg.lastDshTheme
   if (typeof cfg.notify === 'boolean') Config.notify = cfg.notify
   if (typeof cfg.autoRestart === 'boolean') Config.autoRestart = cfg.autoRestart
-  // 控制台 CSS 缩放：用户显式设置才覆盖；未设置时与对话界面共用系统推导默认值。
+  // 界面缩放：控制台 CSS zoom 与 DSH 页 zoomFactor 共用同一个值（50–200）。
+  // 旧配置里两个值可能不同：优先 webZoom（Ctrl+滚轮也在改它），否则取 consoleZoom；超上限的旧 webZoom 收敛到 200。
   // 不再叠加系统 DPI（Chromium 已处理一次）。
-  if (Number.isInteger(cfg.consoleZoom) && cfg.consoleZoom >= 50 && cfg.consoleZoom <= 200) {
-    Config.consoleZoom = cfg.consoleZoom
-    consoleZoomLoaded = true
+  {
+    const savedWeb = Number.isInteger(cfg.webZoom) && cfg.webZoom >= 50 && cfg.webZoom <= 300
+    const savedConsole = Number.isInteger(cfg.consoleZoom) && cfg.consoleZoom >= 50 && cfg.consoleZoom <= 200
+    if (savedWeb || savedConsole) {
+      const z = Math.min(200, Math.max(50, savedWeb ? cfg.webZoom : cfg.consoleZoom))
+      Config.consoleZoom = z
+      Config.webZoom = z
+      uiZoomLoaded = true
+    }
   }
   // tabsEnabled：设置页开关已移除，恒为关闭（精简标题栏）；历史配置里的值不再生效
   // 桌面快捷键模式（默认开启；SELF_TEST 恒关）：旧配置没有这个键 → 本版起一次性自动开启并留痕，
@@ -696,8 +702,6 @@ function applyConfigJson(cfg) {
   if (Number.isFinite(cfg.dshMigrateRetryAt) && cfg.dshMigrateRetryAt > 0) Config.dshMigrateRetryAt = cfg.dshMigrateRetryAt
   if (typeof cfg.defExcludeTryVersion === 'string') Config.defExcludeTryVersion = cfg.defExcludeTryVersion
   if (typeof cfg.panelHideNotified === 'boolean') Config.panelHideNotified = cfg.panelHideNotified
-  // 对话界面缩放：用户改过才持久化；没改过时启动跟随系统默认（见 init）
-  if (Number.isInteger(cfg.webZoom) && cfg.webZoom >= 50 && cfg.webZoom <= 300) { Config.webZoom = cfg.webZoom; webZoomLoaded = true }
 
   // 崩溃提示的"已读/已关闭"记账：按上次崩溃的启动时间戳去重，避免同一条提示每次开控制台都出现
   if (typeof cfg.crashNoticeSeen === 'string') Config.crashNoticeSeen = cfg.crashNoticeSeen
@@ -7066,6 +7070,28 @@ function showWebZoomOverlay(wc) {
   wc.executeJavaScript(js).catch(() => { /* 页面未就绪时静默 */ })
 }
 
+// 界面缩放（唯一缩放设置）：同一比例同时作用于控制台（CSS zoom，经 state.zoom 下发）
+// 与所有 DSH 页面视图（zoomFactor），并落盘持久化。范围 50–200，与滑块一致。
+function applyUiZoom(z, overlayWc) {
+  const n = Math.round(Number(z))
+  if (!Number.isFinite(n)) return Config.consoleZoom
+  const pct = Math.min(200, Math.max(50, n))
+  Config.consoleZoom = pct
+  Config.webZoom = pct
+  pushDshThemeTokensToShell() // 页面 zoom 改了：侧栏边界按新比例重发
+  let first = null
+  for (const t of webTabs) {
+    const wc = t.view.webContents
+    if (wc.isDestroyed()) continue
+    try { wc.setZoomFactor(pct / 100) } catch { /* noop */ }
+    if (!first) first = wc
+  }
+  showWebZoomOverlay(overlayWc || first)
+  webLayout() // 标题栏高度跟当前可见侧（同值）同比放大/缩小
+  saveConfig() // 用户设置持久化：重启后仍保持该缩放
+  return pct
+}
+
 // ---------- 右键编辑菜单（Electron 无默认右键菜单：为控制台、窗口壳与 WebUI 页面补齐 剪切/复制/粘贴/全选） ----------
 // withDev=true（DSHL 控制台）：额外提供"打开开发者工具"与"刷新"，用于 UI 可视化调试
 function attachContextMenu(wc, withDev) {
@@ -7769,15 +7795,9 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
   })
   wc.on('zoom-changed', (_e, direction) => {
     const f = wc.getZoomFactor()
-    const next = direction === 'in' ? Math.min(f + 0.05, 3) : Math.max(f - 0.05, 0.5)
-    for (const t2 of webTabs) {
-      if (!t2.view.webContents.isDestroyed()) { try { t2.view.webContents.setZoomFactor(next) } catch { /* noop */ } }
-    }
-    Config.webZoom = Math.round(next * 100)
-    pushDshThemeTokensToShell() // 页面被 webZoom 放大后，样式用的侧栏边界要按新比例重发
-    webLayout() // 标题栏高度跟 webZoom 同比放大/缩小，页面视图顶部同步重排
-    saveConfig() // 对话窗口 Ctrl+滚轮缩放同样持久化（重启不丢）
-    showWebZoomOverlay(wc)
+    // 上限 2.0 与界面缩放滑块上限 200% 一致（控制台 CSS zoom 超过 200% 会撑坏布局）
+    const next = direction === 'in' ? Math.min(f + 0.05, 2) : Math.max(f - 0.05, 0.5)
+    applyUiZoom(Math.round(next * 100), wc)
     broadcastState()
   })
   wc.on('did-finish-load', () => {
@@ -8451,9 +8471,10 @@ function stateJson() {
       }
     })(),
     consoleOpen: consoleIsOpen(),
-    zoom: Config.consoleZoom,
+    zoom: Config.consoleZoom, // 界面缩放：控制台与 DSH 页同值
     cssZoom: Config.consoleZoom,
     webZoom: Config.webZoom,
+    zoomDefault: defaultWebZoomPct(), // 「恢复默认」按钮只在当前值不等于默认时显示
     // 控制台自己的明暗跟随 DSH 的解析结果（DSH 未采样/不在 → system 跟随系统），不再有独立主题设置
     theme: dshResolvedTheme(),
     titlebarColor: Config.titlebarColor || 'dsh',
@@ -9420,58 +9441,15 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         }
         case 'toggleAutostart': setAutostart(!autostartEnabled()); broadcastState(); return '{}'
         case 'testNotify': notify('DeepSeek Harness', '测试通知：链路正常，点击本通知打开 DeepSeek Harness', WEB_URL); return '{}'
-        case 'setZoom': {
+        case 'setUiZoom': {
           const z = Number(value)
-          // 控制台缩放：50-200，用户设置持久化；显示值与实际 CSS zoom 一一对应
-          if (Number.isInteger(z) && z >= 50 && z <= 200) {
-            Config.consoleZoom = z
-            saveConfig()
-          }
-          webLayout() // 控制台可见时标题栏高度跟 consoleZoom 同比放大/缩小
+          // 界面缩放：50-200，同一比例同时作用于控制台与所有 DSH 页面视图；用户设置持久化
+          if (Number.isInteger(z) && z >= 50 && z <= 200) applyUiZoom(z)
           broadcastState()
           return '{}'
         }
-        case 'resetZoom': {
-          Config.consoleZoom = defaultWebZoomPct()
-          saveConfig()
-          webLayout()
-          broadcastState()
-          return '{}'
-        }
-        case 'setWebZoom': {
-          const z = Number(value)
-          // 对话界面缩放：50-300，同步应用到所有 DSH 页面视图；用户设置持久化（重启不丢）
-          if (Number.isInteger(z) && z >= 50 && z <= 300) {
-            Config.webZoom = z
-            pushDshThemeTokensToShell() // 页面 zoom 改了：侧栏边界按新比例重发
-            let first = null
-            for (const t of webTabs) {
-              const wc = t.view.webContents
-              if (wc.isDestroyed()) continue
-              try { wc.setZoomFactor(z / 100) } catch { /* noop */ }
-              if (!first) first = wc
-            }
-            if (first) showWebZoomOverlay(first)
-            webLayout() // 标题栏高度跟 webZoom 同比放大/缩小
-            saveConfig() // 用户设置持久化：重启后仍保持该缩放
-          }
-          broadcastState()
-          return '{}'
-        }
-        case 'resetWebZoom': {
-          const z = defaultWebZoomPct()
-          Config.webZoom = z
-          pushDshThemeTokensToShell()
-          let first = null
-          for (const t of webTabs) {
-            const wc = t.view.webContents
-            if (wc.isDestroyed()) continue
-            try { wc.setZoomFactor(z / 100) } catch { /* noop */ }
-            if (!first) first = wc
-          }
-          if (first) showWebZoomOverlay(first)
-          webLayout() // 标题栏高度跟 webZoom 同比放大/缩小
-          saveConfig()
+        case 'resetUiZoom': {
+          applyUiZoom(defaultWebZoomPct())
           broadcastState()
           return '{}'
         }
@@ -9954,7 +9932,7 @@ async function runSelfTest() {
     const primScale = prim.scaleFactor || 1
     selftestPrint(`WEB DEFAULT SIZE ${ww2}x${wh2} logical = ${ww2 * primScale}x${wh2 * primScale} physical (0.8 of ${Math.round(prim.size.height * primScale)} physical height, 3:2)`)
     await sleep(2000)
-    // 独立窗口：原生视图（WebContentsView）挂载，初始缩放应等于配置的对话界面缩放
+    // 独立窗口：原生视图（WebContentsView）挂载，初始缩放应等于配置的界面缩放
     openWebUi({ hidden: true })
     const wc = await new Promise((resolve) => {
       const t0 = Date.now()
@@ -9997,7 +9975,7 @@ async function runSelfTest() {
     if (!consoleWc) { selftestPrint('FAILED: console view not created'); app.exit(2); return }
     const title = await consoleWc.executeJavaScript('document.title')
     const consoleOk = await consoleWc.executeJavaScript(
-      "typeof window.dshBridge !== 'undefined' && window._lastZoom !== undefined && typeof window._running === 'boolean' && document.getElementById('consoleNav') !== null && document.getElementById('consoleContent') !== null && document.getElementById('navGeneral') !== null && document.getElementById('navPlugins') !== null && document.getElementById('pagePlugins') !== null && document.getElementById('pluginCards') !== null && document.getElementById('btnPluginEnvGrant') !== null && document.getElementById('navLog') !== null && document.getElementById('btnEnvBack') !== null && document.getElementById('btnOpenEnv') !== null && document.getElementById('btnRecoveryStart') !== null && document.getElementById('btnRecoveryRestart') !== null && document.getElementById('btnRecoveryStop') !== null && document.getElementById('btnRecoveryDiag') !== null && document.getElementById('btnRecoveryDiagDir') !== null && document.getElementById('btnOpenLogsDir') !== null && document.getElementById('recoverySlots') !== null && document.getElementById('logFull') !== null && document.getElementById('logSources') !== null && document.getElementById('logCause') !== null && document.getElementById('logCauseText') !== null && document.getElementById('btnLogCauseJump') !== null && document.getElementById('btnGithub') !== null && document.getElementById('btnChangelog') !== null && document.getElementById('pendingRestartBar') !== null && document.getElementById('btnApplyRestart') !== null && document.getElementById('btnConsoleReturn') !== null && document.getElementById('btnPort') !== null && document.getElementById('feedbackContact') !== null && document.getElementById('btnUpdateNow') !== null && document.getElementById('btnWizardStart') !== null && document.getElementById('wizardPercent') !== null && document.getElementById('btnWizardRetry') !== null && document.getElementById('btnDshUpdateNow') !== null && document.getElementById('launcherVersion') !== null && document.getElementById('dshVersion') !== null && document.getElementById('dshChannelChips') !== null && document.querySelector('#btnZoom .zoom-slider') !== null && document.querySelector('#btnZoom .zoom-value') !== null && document.querySelector('#btnZoom .zoom-reset') !== null && document.querySelector('#btnWebZoom .zoom-slider') !== null && document.querySelector('#btnWebZoom .zoom-value') !== null && document.querySelector('#btnWebZoom .zoom-reset') !== null && document.getElementById('btnReset') !== null ? 'console-ok' : 'console-missing'",
+      "typeof window.dshBridge !== 'undefined' && window._lastZoom !== undefined && typeof window._running === 'boolean' && document.getElementById('consoleNav') !== null && document.getElementById('consoleContent') !== null && document.getElementById('navGeneral') !== null && document.getElementById('navPlugins') !== null && document.getElementById('pagePlugins') !== null && document.getElementById('pluginCards') !== null && document.getElementById('btnPluginEnvGrant') !== null && document.getElementById('navLog') !== null && document.getElementById('btnEnvBack') !== null && document.getElementById('btnOpenEnv') !== null && document.getElementById('btnRecoveryStart') !== null && document.getElementById('btnRecoveryRestart') !== null && document.getElementById('btnRecoveryStop') !== null && document.getElementById('btnRecoveryDiag') !== null && document.getElementById('btnRecoveryDiagDir') !== null && document.getElementById('btnOpenLogsDir') !== null && document.getElementById('recoverySlots') !== null && document.getElementById('logFull') !== null && document.getElementById('logSources') !== null && document.getElementById('logCause') !== null && document.getElementById('logCauseText') !== null && document.getElementById('btnLogCauseJump') !== null && document.getElementById('btnGithub') !== null && document.getElementById('btnChangelog') !== null && document.getElementById('pendingRestartBar') !== null && document.getElementById('btnApplyRestart') !== null && document.getElementById('btnConsoleReturn') !== null && document.getElementById('btnPort') !== null && document.getElementById('feedbackContact') !== null && document.getElementById('btnUpdateNow') !== null && document.getElementById('btnWizardStart') !== null && document.getElementById('wizardPercent') !== null && document.getElementById('btnWizardRetry') !== null && document.getElementById('btnDshUpdateNow') !== null && document.getElementById('launcherVersion') !== null && document.getElementById('dshVersion') !== null && document.getElementById('dshChannelChips') !== null && document.querySelector('#btnUiZoom .zoom-slider') !== null && document.querySelector('#btnUiZoom .zoom-value') !== null && document.querySelector('#btnUiZoom .zoom-reset') !== null && document.getElementById('btnReset') !== null ? 'console-ok' : 'console-missing'",
     )
     selftestPrint(`CONSOLE OK: ${title} | ${consoleOk}`)
     if (consoleOk !== 'console-ok') { selftestPrint('FAILED: console DOM incomplete'); app.exit(2); return }
@@ -10532,12 +10510,32 @@ function systemZoom() {
   return 100
 }
 
+// 主屏物理短边（物理 = DIP × scaleFactor，见 defaultWebSize 同一口径）；取短边避开旋转与宽屏差异。
+// 读不到时返回 0，调用方按「未知屏」保守处理。
+function displayPhysicalShortSide() {
+  try {
+    if (!IS_WIN) return 0
+    const d = screen.getPrimaryDisplay()
+    const s = d && d.size
+    const f = Number(d && d.scaleFactor)
+    if (!s || !(s.width > 0) || !(s.height > 0) || !(f > 0)) return 0
+    return Math.round(Math.min(s.width, s.height) * f)
+  } catch { return 0 }
+}
+
 // 控制台与对话界面的默认缩放同源：系统缩放 ×0.8，再收敛到 100–125%。
 // 锚点：系统 150% → 120%（实机 4K@150% 校准）；125% 及以下 → 100，160% 及以上 → 125。
-// 「控制台缩放」和「对话界面缩放」的默认值都取自这里（见 init()），两者同源同值。
+// 2K 级屏（2560×1440 / 2560×1600、带鱼屏 1440p 等，物理短边 ≤ 1700）默认绝不放大到 100% 以上：
+// 这类屏 Windows 常给 150%，×0.8 得 120%，但逻辑空间本就偏紧（1440p@150% ≈ 1707×960），
+// 放大后更挤。4K（物理短边 2160）及以上仍按上面的公式走。
+// 「界面缩放」的默认值取自这里（见 init()），控制台与 DSH 页共用同一个值。
+const ZOOM_UPGRADE_MIN_SHORT_SIDE = 1700
 function defaultWebZoomPct() {
-  const corrected = Math.round(systemZoom() * (IS_WIN ? 100 / 125 : 1))
-  return Math.min(Math.max(corrected, 100), 125)
+  const scale = systemZoom()
+  const shortSide = displayPhysicalShortSide()
+  const corrected = Math.round(scale * (IS_WIN ? 100 / 125 : 1))
+  const upper = IS_WIN && shortSide > 0 && shortSide <= ZOOM_UPGRADE_MIN_SHORT_SIDE ? 100 : 125
+  return Math.min(Math.max(corrected, 100), upper)
 }
 
 // ---------- DSH market 插件状态同步 ----------
@@ -10613,10 +10611,9 @@ function init() {
   Config.autoRestart = true
   applyRuntimePort(true) // 端口配置生效（启动时 CLI --port 作种子；运行时切换以 Config.port 为准）
   initEnvRuntime()
-  // 两个缩放的默认值同源；用户改过则分别从持久化配置恢复。
+  // 界面缩放的默认值来自系统缩放推导；用户改过则从持久化配置恢复（见 applyConfigJson）。
   const zoomDefault = defaultWebZoomPct()
-  if (!consoleZoomLoaded) Config.consoleZoom = zoomDefault
-  if (!webZoomLoaded) Config.webZoom = zoomDefault
+  if (!uiZoomLoaded) { Config.consoleZoom = zoomDefault; Config.webZoom = zoomDefault }
   // 不再把 nativeTheme.themeSource 跟任何 DSHL 配置绑定：它保持系统默认，DSH 的「跟随系统」才看得到真实系统深浅色；
   // 说明页 / 窗口壳兜底 / 托盘也自然跟随系统。DSHL 标题栏颜色由 Config.titlebarColor 在壳里单独处理。
   // 移除默认应用菜单：其 Ctrl+R 加速键会重载"壳窗口"而非对话页面（视图在主进程持有，壳重载≠页面刷新）。
