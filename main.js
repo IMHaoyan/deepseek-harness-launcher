@@ -715,11 +715,8 @@ function applyConfigJson(cfg) {
   // 老用户没有首装选择字段：保留既有默认代装；新用户 pending 必须显式选择。
   Config.pluginSetupChoice = ['pending', 'install', 'skip'].includes(cfg.pluginSetupChoice)
     ? cfg.pluginSetupChoice : (cfg.pluginSetupChoice === undefined ? 'install' : 'pending')
-  // 缺字段/null 是旧版默认全装；显式清单按首装时所选保存，升级不能扩大选择。
-  try {
-    Config.pluginSetupSelectedIds = cfg.pluginSetupSelectedIds == null ? null
-      : normalizePluginSetupSelection(cfg.pluginSetupSelectedIds)
-  } catch { Config.pluginSetupSelectedIds = [] } // 坏配置不得悄悄回退全选
+  // 缺字段/null 是旧版默认全装；显式清单按首装时所选保存，升级不扩大选择（剔除已退出预装的 id / 继承继任槽位 id）。
+  Config.pluginSetupSelectedIds = migratePersistedPluginSetupSelection(cfg.pluginSetupSelectedIds, Config.pluginSetupChoice)
   // 推荐插件（npm 分发）默认自动安装记账：每个启动器版本只自动尝试一次；
   // pluginAutoDeclined 记「用户手动卸载过」的插件 id，卸载过的以后不再自动装回来（手动装回来会清除）。
   if (typeof cfg.pluginAutoInstallTriedVersion === 'string') Config.pluginAutoInstallTriedVersion = cfg.pluginAutoInstallTriedVersion
@@ -5669,6 +5666,26 @@ function normalizePluginSetupSelection(selectedIds) {
   }
   // 按权威清单排序并去重，不接受渲染进程指定包名或任意安装目标。
   return presets.filter((id) => selectedIds.includes(id))
+}
+
+// 预装槽位跨版本继任映射：旧预装项被新预装包替换时，用户对该槽位的勾选由继任项继承（键值都是选择清单 id）。
+const PRESET_ID_SUCCESSORS = { 'bridge-next': 'agent-bridge' }
+
+/**
+ * 本地持久化选择（config.json）的迁移，仅用于 applyConfigJson；渲染进程 IPC 仍走严格 normalizePluginSetupSelection。
+ * 预装清单演进（旧项改手动 / 被继任包替换）时映射继任 id、剔除已退出预装的 id，不把整份选择抹成 []
+ * （旧写法会把其余有效勾选连带关掉，造成「install 却全部已关闭自动安装」的矛盾态）。结果始终是当前预装集合的子集，不扩大。
+ */
+function migratePersistedPluginSetupSelection(savedIds, choice) {
+  if (savedIds == null) return null
+  if (!Array.isArray(savedIds) || savedIds.length > 100 || savedIds.some((id) => typeof id !== 'string')) return []
+  const mapped = savedIds.map((id) => (Object.prototype.hasOwnProperty.call(PRESET_ID_SUCCESSORS, id) ? PRESET_ID_SUCCESSORS[id] : id))
+  const allowed = new Set(pluginSetupPlugins().map((p) => p.id))
+  const kept = Array.from(new Set(mapped.filter((id) => allowed.has(id))))
+  // 只有磁盘上原值已是 [] 且 choice='install' 才是旧版误清落盘的遗留态（UI 的 install 路径拒绝提交空选择，skip 才写 []）：
+  // 归一为 null（与缺字段默认全选同语义，仍尊重 pluginAutoDeclined）。非空数组过滤后为空的属于无有效项输入，保持 [] fail-closed。
+  if (choice === 'install' && savedIds.length === 0) return null
+  return normalizePluginSetupSelection(kept)
 }
 
 function pluginSetupSelected(id) {

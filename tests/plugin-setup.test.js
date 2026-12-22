@@ -54,7 +54,7 @@ function harness(options = {}) {
     notePluginReleaseAgeRetry() {}, invalidatePluginInventory() {},
   }
   const names = Object.keys(ctx)
-  const api = new Function(...names, driver + '\nreturn { maybeAutoInstallRecommendedPlugins, runAutoInstallPlugins, setPluginSetupChoice, pluginSetupPlugins, normalizePluginSetupSelection, pluginSetup, getPromise: () => autoPluginPromise };')(...names.map((key) => ctx[key]))
+  const api = new Function(...names, driver + '\nreturn { maybeAutoInstallRecommendedPlugins, runAutoInstallPlugins, setPluginSetupChoice, pluginSetupPlugins, normalizePluginSetupSelection, migratePersistedPluginSetupSelection, pluginSetup, getPromise: () => autoPluginPromise };')(...names.map((key) => ctx[key]))
   return { api, calls, Config, installed, upgrade: (next) => { version = next } }
 }
 
@@ -299,9 +299,9 @@ test('新用户默认 pending，旧配置缺字段迁移 install，显式 choice
   const migrationStart = main.indexOf("  if (typeof cfg.pluginMarketAutoTryVersion === 'string')")
   const migrationEnd = main.indexOf('  // 退役插件', migrationStart)
   assert.ok(migrationStart > 0 && migrationEnd > migrationStart)
-  const migrateSource = new Function('Config', 'cfg', 'normalizePluginSetupSelection', main.slice(migrationStart, migrationEnd))
-  const normalize = harness().api.normalizePluginSetupSelection
-  const migrate = (Config, cfg) => migrateSource(Config, cfg, normalize)
+  const migrateSource = new Function('Config', 'cfg', 'migratePersistedPluginSetupSelection', main.slice(migrationStart, migrationEnd))
+  const migrateFn = harness().api.migratePersistedPluginSetupSelection
+  const migrate = (Config, cfg) => migrateSource(Config, cfg, migrateFn)
   assert.equal(initial.pluginSetupSelectedIds, null, '新用户候选清单默认全选')
   for (const [input, expected] of [[{}, 'install'], [{ pluginSetupChoice: 'pending' }, 'pending'], [{ pluginSetupChoice: 'install' }, 'install'], [{ pluginSetupChoice: 'skip' }, 'skip'], [{ pluginSetupChoice: 'corrupt' }, 'pending']]) {
     const Config = { ...initial }
@@ -313,14 +313,51 @@ test('新用户默认 pending，旧配置缺字段迁移 install，显式 choice
     assert.equal(Config.pluginSetupSelectedIds, null, '旧配置缺少选择字段保留默认全选')
   }
   for (const [selection, expected] of [
-    [null, null], [[], []], [['b', 'dshmarket', 'b'], ['dshmarket', 'b']],
-    ['a', []], [{ a: true }, []], [false, []], [['a', 'unknown'], []],
-    [['manual'], []], [['a', 1], []],
+    [null, null], [[], null], [['b', 'dshmarket', 'b'], ['dshmarket', 'b']],
+    ['a', []], [{ a: true }, []], [false, []], [['a', 'unknown'], ['a']],
+    [['manual'], []], [['a', 1], []], [['dshmarket', 'a'], ['dshmarket', 'a']],
   ]) {
     const Config = { ...initial }
     migrate(Config, { pluginSetupChoice: 'install', pluginSetupSelectedIds: selection })
-    assert.deepEqual(Config.pluginSetupSelectedIds, expected, 'selection 迁移必须校验真实 allowlist 并对损坏配置 fail-closed')
+    assert.deepEqual(Config.pluginSetupSelectedIds, expected, 'selection 迁移只收敛预装子集不扩大；非数组/非字符串结构损坏 fail-closed 为 []')
   }
+  // install + 空数组（旧版误清落盘）恢复默认全选 null；skip + 空数组是合法跳过选择，保留 []
+  const skipConfig = { ...initial }
+  migrate(skipConfig, { pluginSetupChoice: 'skip', pluginSetupSelectedIds: [] })
+  assert.deepEqual(skipConfig.pluginSetupSelectedIds, [], 'skip 的空选择数组保留不恢复全选')
+})
+
+test('本地持久化选择迁移（真注册表）：旧 6 项保留有效勾选、旧桥继任映射、不误清成 []；渲染进程 IPC 仍严格拒绝', () => {
+  const regStart = main.indexOf('const MANAGED_NPM_PLUGINS = [')
+  const regEnd = main.indexOf('\n]\n', regStart) + 3
+  const registry = new Function(main.slice(regStart, regEnd) + '; return MANAGED_NPM_PLUGINS')()
+  const sliceFn = (sig) => {
+    const s = main.indexOf(sig)
+    assert.ok(s >= 0, '找不到 ' + sig)
+    return main.slice(s, main.indexOf('\n}\n', s) + 3)
+  }
+  const aliasLine = main.slice(main.indexOf('const PRESET_ID_SUCCESSORS = '), main.indexOf('\n', main.indexOf('const PRESET_ID_SUCCESSORS = ')))
+  const src = [
+    aliasLine,
+    sliceFn('function pluginSetupPlugins() {'),
+    sliceFn('function normalizePluginSetupSelection(selectedIds) {'),
+    sliceFn('function migratePersistedPluginSetupSelection(savedIds, choice) {'),
+  ].join('\n')
+  const migrate = new Function('MANAGED_NPM_PLUGINS', 'market', src + '\nreturn migratePersistedPluginSetupSelection')(registry, { PLUGIN_NAME: 'dshmarket' })
+
+  assert.deepEqual(migrate(['dshmarket', 'bridge-next', 'mcp-connector', 'usage-billing', 'skills-manager', 'rewind'], 'install'),
+    ['dshmarket', 'agent-bridge', 'usage-billing', 'skills-manager', 'rewind'],
+    '旧 6 项选择：mcp-connector 退出预装被剔除、bridge-next 映射继任 agent-bridge，其余勾选保留，不再抹成 []')
+  assert.deepEqual(migrate(['dshmarket', 'mcp-connector', 'usage-billing'], 'install'), ['dshmarket', 'usage-billing'],
+    '当年没勾手机连接槽位的用户不会被动塞入继任桥（不扩大选择）')
+  assert.equal(migrate([], 'install'), null, '被旧版误清成 [] 落盘的 install 配置恢复默认全选 null')
+  assert.deepEqual(migrate([], 'skip'), [], 'skip 的空数组保持不变')
+  assert.deepEqual(migrate(['dshmarket', 1], 'install'), [], '含非字符串元素的损坏配置 fail-closed 为 []')
+  assert.deepEqual(migrate(['dshmarket'], 'install'), ['dshmarket'], '只勾一项的选择保持一项（收敛为 null 以外的子集）')
+
+  // 渲染进程 IPC 仍走严格 normalizePluginSetupSelection：旧/手动 id 直接拒绝、不改配置
+  const ipc = harness().api.setPluginSetupChoice('install', ['manual'])
+  assert.equal(ipc.ok, false, '渲染进程提交非预装 id 仍被拒绝')
 })
 
 test('首装 IPC 转交 choice 和 selectedIds，state 下发真实选择与安装进度', () => {
