@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto')
  * Callers hold the launcher's profile-operation lock. Read again after pnpm exits
  * so its dependency changes and unrelated bundle selections are preserved.
  */
-function ensureProfileBundle(profileDir, name) {
+function ensureProfileBundle(profileDir, name, opts = {}) {
   if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u.test(name)) {
     throw new Error('无效的插件包名')
   }
@@ -19,9 +19,17 @@ function ensureProfileBundle(profileDir, name) {
   const bundles = manifest.dsh?.profile?.bundles ?? []
   if (!Array.isArray(bundles) || bundles.some((entry) => typeof entry !== 'string')) throw new Error('profile bundles 格式错误')
   if (bundles.includes(name)) return false
-  if (typeof manifest.dependencies?.[name] !== 'string') throw new Error('插件依赖尚未安装：' + name)
+  // 只有 DSH 安装树自带的 bundle 才允许脱离 profile dependencies 登记（安装树包本来就不写 profile dependencies）。
+  const inProfileDeps = typeof manifest.dependencies?.[name] === 'string'
+  let installDir = ''
+  if (!inProfileDeps && typeof opts.resolveInstallPackageDir === 'function') {
+    try { installDir = String(opts.resolveInstallPackageDir(name) || '') } catch { installDir = '' }
+  }
+  if (!inProfileDeps && !installDir) throw new Error('插件依赖尚未安装：' + name)
   // link: packages are supported, but a patch must stay inside the real package.
-  const packageDir = fs.realpathSync(path.join(profileDir, 'node_modules', ...name.split('/')))
+  const packageDir = installDir
+    ? fs.realpathSync(installDir)
+    : fs.realpathSync(path.join(profileDir, 'node_modules', ...name.split('/')))
   const pkg = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'))
   const patch = pkg.dsh?.bundle?.patch
   if (pkg.name !== name || typeof patch !== 'string' || !patch || patch.includes('\\') || patch.includes('\0')) {

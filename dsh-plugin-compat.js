@@ -158,15 +158,16 @@ function installModulesDirsFromDshBin(binPath) {
 }
 
 /**
- * 造一个 manifest 读取器：先 profile 的 node_modules，再 dsh 安装树的 node_modules。
+ * 造一个 manifest 读取器：安装树优先（与 app-boot resolveBundleDir 一致），再 profile 的 node_modules。
+ * 内置化后 profile 里可能还留着旧副本：DSH 实际加载的是安装树那份，预判也必须按它判，不能拿旧副本误报。
  * @returns {(name:string) => ({manifest:object, from:'profile'|'install'}|undefined)}
  */
 function makeManifestReader(input = {}) {
   const bases = []
-  if (input.profileDir) bases.push({ dir: path.join(String(input.profileDir), 'node_modules'), from: 'profile' })
   for (const dir of (input.installModulesDirs || [])) {
     if (dir) bases.push({ dir: String(dir), from: 'install' })
   }
+  if (input.profileDir) bases.push({ dir: path.join(String(input.profileDir), 'node_modules'), from: 'profile' })
   return function readManifest(name) {
     const key = String(name || '')
     if (!PACKAGE_NAME_RE.test(key)) return undefined
@@ -180,6 +181,53 @@ function makeManifestReader(input = {}) {
     }
     return undefined
   }
+}
+
+/**
+ * 读 DSH 安装锚点（@deepseek-ai/dsh/package.json）：定位判据与 dsh-plugin-manager 的 installAnchor 同源。
+ * @returns {{ anchor:string, manifest:object } | null}
+ */
+function readInstallationManifest(installModulesDirs) {
+  for (const dir of (Array.isArray(installModulesDirs) ? installModulesDirs : [])) {
+    if (!dir) continue
+    const anchor = path.join(String(dir), '@deepseek-ai', 'dsh', 'package.json')
+    try {
+      if (!fs.statSync(anchor).isFile()) continue
+      const manifest = JSON.parse(fs.readFileSync(anchor, 'utf8'))
+      if (manifest && manifest.name === '@deepseek-ai/dsh') return { anchor, manifest }
+    } catch { /* 换下一个候选 */ }
+  }
+  return null
+}
+
+/**
+ * 包是否已由 DSH 安装树携带（「官方内置」）：判据与 dsh-plugin-manager 的 shipped 完全一致
+ * （installation.dependencies 含该包名），不是看 scope 或看 bundles 猜的。
+ * 内置后 DSH 按安装树优先解析并拒绝插件管理器卸载（not-removable），调用方据此切换卡片与动作语义。
+ * 返回 null = 未内置（或安装清单读不到）；非空 dir 是安装树里实际生效的包目录（dsh/node_modules 优先于顶层）。
+ */
+function readShippedBundle(installModulesDirs, packageName) {
+  const name = String(packageName || '')
+  if (!PACKAGE_NAME_RE.test(name)) return null
+  const found = readInstallationManifest(installModulesDirs)
+  if (!found) return null
+  const deps = found.manifest.dependencies
+  if (!deps || typeof deps !== 'object' || !Object.prototype.hasOwnProperty.call(deps, name)) return null
+  const dirs = []
+  const addDir = (d) => { if (d && !dirs.includes(d)) dirs.push(d) }
+  addDir(path.join(path.dirname(found.anchor), 'node_modules'))
+  for (const d of installModulesDirs) addDir(d)
+  const parts = name.split('/')
+  for (const base of dirs) {
+    const pkgDir = path.join(String(base), ...parts)
+    try {
+      const pkgFile = path.join(pkgDir, 'package.json')
+      if (!fs.statSync(pkgFile).isFile()) continue
+      const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'))
+      return { name, version: String(pkg.version || ''), dir: pkgDir, manifest: pkg }
+    } catch { /* 换下一个解析目录 */ }
+  }
+  return { name, version: '', dir: '', manifest: null }
 }
 
 /**
@@ -257,6 +305,7 @@ module.exports = {
   modulesDirFromDshBin,
   installModulesDirsFromDshBin,
   makeManifestReader,
+  readShippedBundle,
   judgeTargets,
   checkProfileCompat,
 }

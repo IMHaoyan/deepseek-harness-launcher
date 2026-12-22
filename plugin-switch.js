@@ -22,10 +22,12 @@ const PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 
 let HOME = ''
 let logFn = () => {}
+let resolveInstallPackageDir = null
 
 function initPluginSwitch(opts = {}) {
   HOME = opts.home || ''
   logFn = opts.log || (() => {})
+  resolveInstallPackageDir = typeof opts.resolveInstallPackageDir === 'function' ? opts.resolveInstallPackageDir : null
 }
 
 function log(message) {
@@ -146,19 +148,33 @@ function packagePatchFiles(packageName, explicitProfileDir = '') {
   const name = String(packageName || '')
   if (!name || !PACKAGE_NAME_RE.test(name)) return []
   const dir = explicitProfileDir || profileDir()
-  const packageDir = path.join(dir, 'node_modules', name)
-  const files = []
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'))
-    const declared = manifest && manifest.dsh && manifest.dsh.bundle ? manifest.dsh.bundle.patch : ''
-    if (typeof declared === 'string' && declared !== '') {
-      const patchFile = path.resolve(packageDir, declared)
-      const rel = path.relative(packageDir, patchFile)
-      if (!rel.startsWith('..') && !path.isAbsolute(rel)) files.push(patchFile)
-    }
-  } catch { /* package not installed or manifest unreadable */ }
-  files.push(path.join(packageDir, 'cordis.patch.yml'))
-  return files
+  const filesFor = (packageDir) => {
+    const files = []
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'))
+      const declared = manifest && manifest.dsh && manifest.dsh.bundle ? manifest.dsh.bundle.patch : ''
+      if (typeof declared === 'string' && declared !== '') {
+        const patchFile = path.resolve(packageDir, declared)
+        const rel = path.relative(packageDir, patchFile)
+        if (!rel.startsWith('..') && !path.isAbsolute(rel)) files.push(patchFile)
+      }
+    } catch { /* package not installed or manifest unreadable */ }
+    files.push(path.join(packageDir, 'cordis.patch.yml'))
+    return files
+  }
+  const hasFile = (files) => files.some((f) => { try { return fs.statSync(f).isFile() } catch { return false } })
+  // 内置 bundle 的 patch 优先读安装树：包可能不在 profile/node_modules，或 profile 残留旧副本（与 resolveBundleDir 一致）。
+  const candidates = []
+  if (typeof resolveInstallPackageDir === 'function'
+    && (!explicitProfileDir || path.resolve(dir) === path.resolve(profileDir()))) {
+    try { const p = resolveInstallPackageDir(name); if (p) candidates.push(String(p)) } catch { /* 落回 profile */ }
+  }
+  candidates.push(path.join(dir, 'node_modules', name))
+  for (const packageDir of candidates) {
+    const files = filesFor(packageDir)
+    if (hasFile(files)) return files
+  }
+  return filesFor(candidates[candidates.length - 1])
 }
 
 /** The loader row ids one installed package owns. */
@@ -527,7 +543,7 @@ function setEnabled(packageName, enabled) {
     const carriers = carrierDisableIds(packageName)
     if (!rows.length && !carriers.length) return { ok: false, error: '无法识别该插件的加载项，未写入补丁层' }
     if (enabled) {
-      try { ensureProfileBundle(path.dirname(profileManifestPath()), packageName) }
+      try { ensureProfileBundle(path.dirname(profileManifestPath()), packageName, { resolveInstallPackageDir }) }
       catch (error) { return { ok: false, error: '无法登记插件 bundle：' + error.message } }
     }
     // 先记 durable 选择，再写 patch：中途崩溃时下次 reconcile 会按选择补全。

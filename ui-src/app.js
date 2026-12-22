@@ -2774,11 +2774,15 @@ function pluginMatches(p, filter, query) {
   // 「计数 7、筛已安装出来 8 张」这种自相矛盾。
   if (filter === 'installed' && !p.installed) return false;
   if (filter === 'available' && p.installed) return false;
-  // 归属标签筛选：按标签的 key 算（不是文案）——「已关闭自动安装」仍然算 DSHL 预装成员
+  // 预装与官方推荐按标签的 key 算（不是文案）——「已关闭自动安装」仍然算 DSHL 预装成员
   const tags = Array.isArray(p.tags) ? p.tags : [];
+  // 「其它收录」= 已收录（非 profile: 卡片）里不属于「DSHL 预装」「官方推荐」的其余项；不含未收录的 Profile 其他插件。
+  if (filter === 'other-curated') {
+    if (isProfileInventoryCard(p)) return false;
+    if (tags.some((t) => t && (t.key === 'preinstall' || t.key === 'official'))) return false;
+  }
   if (filter === 'preinstall' && !tags.some((t) => t.key === 'preinstall')) return false;
   if (filter === 'official' && !tags.some((t) => t.key === 'official')) return false;
-  if (filter === 'other' && tags.length) return false; // 「其他」= 两枚标签都不带的
   if (!query) return true;
   return [p.name, p.subtitle, p.description, p.id, p.category].some((v) => String(v || '').toLowerCase().includes(query));
 }

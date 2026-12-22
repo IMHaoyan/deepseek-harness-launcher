@@ -292,18 +292,23 @@ function verifyNpmManifestShape(manifest, expectedName) {
   return { name: expectedName, version, peerDependencies }
 }
 
-async function verifyNpmPackage(name) {
+async function verifyNpmPackage(name, version) {
   if (!NPM_PACKAGE_PATTERN.test(name)) throw new Error('npm 包名格式不合法')
+  const hasVersion = version !== undefined && version !== null && version !== ''
+  const exact = hasVersion ? String(version) : ''
+  if (hasVersion && !EXACT_VERSION_PATTERN.test(exact)) throw new Error('npm 未提供精确的版本号')
   let raw
   try {
-    raw = await httpJsonFetch(`${NPM_REGISTRY_ORIGIN}/${encodeURIComponent(name)}/latest`, {
+    raw = await httpJsonFetch(`${NPM_REGISTRY_ORIGIN}/${encodeURIComponent(name)}/${exact ? encodeURIComponent(exact) : 'latest'}`, {
       allowedOrigin: NPM_REGISTRY_ORIGIN,
       maxBytes: 1 * 1024 * 1024,
     })
   } catch (e) {
-    throw new Error('无法从 npm 官方源验证包（' + ((e && e.message) || String(e)) + '）')
+    throw new Error('无法从 npm 官方源验证包' + (exact ? '@' + exact : '') + '（' + ((e && e.message) || String(e)) + '）')
   }
-  return verifyNpmManifestShape(raw, name)
+  const out = verifyNpmManifestShape(raw, name)
+  if (exact && out.version !== exact) throw new Error('npm 返回的版本 ' + out.version + ' 与请求 ' + exact + ' 不一致')
+  return out
 }
 
 // pnpm 11 起默认带 24h「新版本观察期」（minimumReleaseAge 默认 1440 分钟），而且它在每次
@@ -768,12 +773,18 @@ async function installByName(name, opts = {}) {
   s.error = ''
   let installSpec = ''
   try {
+    // opts.targetVersion：官方同版本包（版本与 DSH 严格锁死）指定安装精确版本，不退化为 npm latest。
+    const hasTargetVersion = opts.targetVersion !== undefined && opts.targetVersion !== null
+    const targetVersion = hasTargetVersion ? String(opts.targetVersion).trim() : ''
+    if (hasTargetVersion && !EXACT_VERSION_PATTERN.test(targetVersion)) {
+      throw new Error('安装目标版本必须是精确版本号（收到 ' + (targetVersion || '空') + '）')
+    }
     const before = pluginStateOf(readProfileManifest(), pkg)
     if (before.installed && before.bundle && !opts.force) {
       s.busy = ''
       return { ok: true, already: true, version: before.version }
     }
-    const verified = await verifyNpmPackage(pkg)
+    const verified = hasTargetVersion ? await verifyNpmPackage(pkg, targetVersion) : await verifyNpmPackage(pkg)
     installSpec = pkg + '@' + verified.version
     log('installing ' + pkg + '@' + verified.version + '（npm 官方源校验通过）…')
     // -w：profile 目录本身是一个 pnpm workspace 根（pnpm-workspace.yaml），

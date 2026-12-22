@@ -250,7 +250,7 @@ test('卡片与提示条接线：需授权文案、gate 字段、授权命令都
   const app = read('ui-src/app.js')
   const html = read('ui-src/index.html')
   assert.match(main, /gate: \{\n\s+state: gate\.state,/, '卡片要带上门禁预判结果')
-  assert.match(main, /const gate = pluginGateVerdict\(d\.npm, latest\)/, 'npm 插件卡片要按目标版本预判')
+  assert.match(main, /pluginGateVerdict\(d\.npm, latest\)/, 'npm 插件卡片（非内置态）要按目标版本预判')
   assert.match(main, /gateState: gate\.state,/, '按钮形态要吃预判结果')
   assert.match(main, /pluginBusyLabel[\s\S]{0,400}?grant-update'\) return '授权并更新中…'/, '授权中要有自己的忙态文案')
   assert.match(app, /'需授权后更新到 v' \+ p\.latestVersion/, '被挡住时不能写「可更新到 vX」')

@@ -31,7 +31,7 @@ const isBridgePayloadSpec = new Function(extractSync('isBridgePayloadSpec') + '\
 const MIGRATION_ID = 'bridge-payload-to-npm-1'
 const BRIDGE = '@agents-anywhere/dsh-bridge-next'
 
-function loadMigration({ marked = '', selfTest = false, state = {}, installResult = { ok: true, version: '2.0.2' } } = {}) {
+function loadMigration({ marked = '', selfTest = false, state = {}, installResult = { ok: true, version: '2.0.2' }, registry = [{ id: 'bridge-next', npm: BRIDGE, buildAllowlist: ['@dataiku/uv@0.12.0'] }] } = {}) {
   const logs = []
   const calls = { install: 0, save: 0, rm: 0, opts: null }
   const Config = { bridgePayloadMigrated: marked }
@@ -44,7 +44,7 @@ function loadMigration({ marked = '', selfTest = false, state = {}, installResul
     'SELF_TEST', 'Config', 'BRIDGE_PAYLOAD_MIGRATION', 'BRIDGE_PLUGIN', 'MANAGED_NPM_PLUGINS', 'market', 'log', 'saveConfig', 'fs', 'path', 'HOME',
     src,
   )(
-    selfTest, Config, MIGRATION_ID, BRIDGE, [{ id: 'bridge-next', npm: BRIDGE, buildAllowlist: ['@dataiku/uv@0.12.0'] }], market,
+    selfTest, Config, MIGRATION_ID, BRIDGE, registry, market,
     (line) => logs.push(String(line)),
     () => { calls.save += 1 },
     { rmSync: () => { calls.rm += 1 } },
@@ -107,6 +107,17 @@ test('迁移失败：不记账（下次启动重试），只留日志', async ()
   assert.equal(run.calls.save, 0)
   assert.equal(run.calls.rm, 0)
   assert.ok(run.logs.some((line) => line.includes('迁移到 npm 版本失败')), run.logs.join(' | '))
+})
+
+test('旧桥已移出注册表（被 Agent 接入替换退役）：不再迁移到 npm 旧桥，直接记账交给退役清理', async () => {
+  const run = loadMigration({
+    registry: [{ id: 'agent-bridge', npm: '@agents-anywhere/dsh-agent-bridge' }],
+    state: { installed: true, spec: 'link:C:/Users/me/.dsh/dshl/bridge-payloads/a/bridge-next.tgz' },
+  })
+  assert.equal(await run.fn(), false)
+  assert.equal(run.calls.install, 0, '旧桥退役后不能再把它装成 npm 版（否则会先迁再卸）')
+  assert.equal(run.Config.bridgePayloadMigrated, MIGRATION_ID)
+  assert.equal(run.calls.save, 1)
 })
 
 test('接线：启动服务前先迁移，再打运行时补丁', () => {

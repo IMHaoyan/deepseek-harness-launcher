@@ -39,12 +39,24 @@ test('safeModeKeepsBundle：只保留官方 @deepseek-ai/* 与桌面登录辅助
   assert.equal(ctx.keep('dsh-computer-use-win'), false)
 })
 
-test('电脑操作不再归 DSHL 管理，但用户装了它仍应在插件页可见', () => {
+test('电脑操作与划线提问不再归 DSHL 管理，但用户装了它仍应在插件页可见', () => {
   const regOnly = main.slice(main.indexOf('const MANAGED_NPM_PLUGINS = ['), main.indexOf('\n]\n', main.indexOf('const MANAGED_NPM_PLUGINS = [')) + 3)
   assert.doesNotMatch(regOnly, /dsh-computer-use-win/, '注册表里不应再有电脑操作卡片')
-  assert.match(main, /IGNORED_NPM_PLUGINS = new Set\(\['dsh-computer-use-win'\]\)/, '要有明确的忽略清单')
+  assert.doesNotMatch(regOnly, /dsh-sidebar-qa/, '注册表里不应再有划线提问卡片')
+  assert.match(main, /IGNORED_NPM_PLUGINS = new Set\(\['dsh-computer-use-win', 'dsh-sidebar-qa'\]\)/, '要有明确的忽略清单')
+  assert.doesNotMatch(main.slice(main.indexOf('const RETIRED_NPM_PLUGINS = ['), main.indexOf('\n]\n', main.indexOf('const RETIRED_NPM_PLUGINS = [')) + 3),
+    /dsh-sidebar-qa/, '划线提问不进退役自动卸载清单：不替用户强卸已装的实例')
   assert.match(main, /if \(!\(opts && opts\.includeIgnored\) && IGNORED_NPM_PLUGINS\.has\(name\)\) return undefined/,
     '未生效证据默认过滤忽略清单（不拉高主页面警示）')
+  // 用真 IGNORED_NPM_PLUGINS 跑真 activationIssueOf：默认不计入，插件页显式 includeIgnored 仍能拿到真实状态
+  const ignoredSet = new Function(main.slice(main.indexOf('const IGNORED_NPM_PLUGINS = '), main.indexOf('\n', main.indexOf('const IGNORED_NPM_PLUGINS = '))) + '; return IGNORED_NPM_PLUGINS')()
+  const issue = { kind: 'inactive', packageName: 'dsh-sidebar-qa', entryId: 'x', detail: 'failed to import', services: [] }
+  const probeCtx = { IGNORED_NPM_PLUGINS: ignoredSet, server: { activationIssues: [issue] }, pluginActivation: require('../plugin-activation') }
+  vm.createContext(probeCtx)
+  const probeSrc = main.slice(main.indexOf('function activationIssueOf('), main.indexOf('\n}\n', main.indexOf('function activationIssueOf(')) + 3)
+  vm.runInContext(probeSrc, probeCtx)
+  assert.equal(probeCtx.activationIssueOf('dsh-sidebar-qa'), undefined, '划线提问默认不触发未生效警示')
+  assert.equal(probeCtx.activationIssueOf('dsh-sidebar-qa', { includeIgnored: true }), issue, '已装的划线提问卡片仍能看到真实未生效证据')
   assert.doesNotMatch(main, /Array\.from\(IGNORED_NPM_PLUGINS\)/, '不能把忽略包塞进 inventory 的 known 集合（否则装了就看不见）')
   const inv = sliceBetween(main, 'function pluginInventoryCards()', 'function invalidatePluginInventory', 'pluginInventoryCards')
   assert.match(inv, /const known = new Set\(MANAGED_NPM_PLUGINS\.map\(\(d\) => d\.npm\)\.concat\(\[market\.PLUGIN_NAME\]\)\)/,

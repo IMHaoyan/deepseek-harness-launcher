@@ -1479,6 +1479,12 @@ function isBridgePayloadSpec(spec) {
 async function maybeMigrateBridgePayloadInstall() {
   if (SELF_TEST) return false
   if (Config.bridgePayloadMigrated === BRIDGE_PAYLOAD_MIGRATION) return false
+  // 旧桥已退役（被 Agent 接入替换）：不再迁到 npm 旧桥，交给退役清理卸载，避免先迁再卸。
+  if (!MANAGED_NPM_PLUGINS.some((d) => d.npm === BRIDGE_PLUGIN)) {
+    Config.bridgePayloadMigrated = BRIDGE_PAYLOAD_MIGRATION
+    saveConfig()
+    return false
+  }
   const cur = market.getState(BRIDGE_PLUGIN)
   if (!cur.installed || !isBridgePayloadSpec(cur.spec)) {
     Config.bridgePayloadMigrated = BRIDGE_PAYLOAD_MIGRATION
@@ -4096,33 +4102,30 @@ function cleanInstalledVersion(spec) {
 // 卡片渲染 / 安装 / 卸载 / 更新检查都是通用的（统一走 market.installByName / uninstallByName）。
 // autoInstall: true 表示「默认代装」：首次运行或升级到本版本时由启动器自动补装一次
 //（见 maybeAutoInstallRecommendedPlugins）；用户手动卸载过就不再自动装回来。
-// 当前默认代装集合：手机连接 / MCP 连接器 / 用量与计费 / 技能管理 / 对话回退（另含插件市场）。
-// 不代装的（卡片不显示预装标签，仍可一键装）：界面类（增强侧边栏、划线提问、Codex 风格界面）、
-// 会话导入、上下文洞察、图像生成、会话归档。
+// 当前默认代装集合：Agent 接入 / 用量与计费 / 技能管理 / 对话回退（另含插件市场）。
+// 不代装的（卡片不显示预装标签，仍可一键装）：界面类（增强侧边栏、Codex 风格界面）、
+// 侧边对话（官方同版本包，见 officialDsh）、会话导入、上下文洞察、图像生成、会话归档、MCP 连接器。
 // MCP Lens 已摘出注册表，只留在 RETIRED_NPM_PLUGINS：页面不再有卡片，
 // 老用户机器上残留的实例由 maybeRemoveRetiredPlugins 自动卸载。改集合须同步
 // tests/plugin-page-wiring.test.js 的默认代装断言与 docs/internals.md 的预装清单。
 //
-// 明确不归 DSHL 管理的插件：插件页不展示、未生效提示不计入、兼容预判不参与，
-// 已装的实例原样留给 DSH 自己（2026-11-23：电脑操作插件与新版 DSH 的 ctx.root inject
-// 不兼容，用户要求从插件管理页移除并不再由 DSHL 管理）。
-const IGNORED_NPM_PLUGINS = new Set(['dsh-computer-use-win'])
+// 明确不归 DSHL 管理的插件：插件页不展示推荐卡片、未生效提示不计入、兼容预判不参与，
+// 已装的实例原样留给 DSH 自己（用户自己装了的仍进「Profile 中的其他插件」）。
+// 电脑操作：2026-11-23 因与新版 DSH 的 ctx.root inject 不兼容移出；
+// 划线提问：2026-12-22 应用户要求移出推荐清单，不再由 DSHL 收录。
+const IGNORED_NPM_PLUGINS = new Set(['dsh-computer-use-win', 'dsh-sidebar-qa'])
 const MANAGED_NPM_PLUGINS = [
   {
-    id: 'bridge-next',
+    id: 'agent-bridge',
     order: 20,
-    npm: '@agents-anywhere/dsh-bridge-next',
-    name: '手机连接',
+    npm: '@agents-anywhere/dsh-agent-bridge',
+    name: 'Agent 接入',
     autoInstall: true,
-    // 手机连接会带进 @dataiku/uv@0.12.0；它的 postinstall 只是把
-    // @dataiku/uv-win32-x64 里的 uv.exe 复制到包目录，不联网。pnpm 11
-    // 默认把依赖的安装脚本当任意代码拦截，这里只对 DSHL 审核过的精确版本预授权。
-    buildAllowlist: ['@dataiku/uv@0.12.0'],
-    subtitle: 'DSH Bridge Next · 远程连接',
-    description: '在 DSH 设置页提供「手机连接」分区，支持手机扫码、云端登录和本机会话管理。',
+    subtitle: '@agents-anywhere/dsh-agent-bridge',
+    description: '内置 Agents Anywhere Connector，支持手机与 Web 端到端加密远程操控 DSH 与本机 Agent；同时支持通过 ACP 与 AAP 将本地应用、脚本和自动化工具接入 DSH，共用会话、模型与工具。',
     icon: '📱',
     category: '远程连接',
-    repo: '', // 没有公开仓库：标题保持不可点
+    repo: 'https://github.com/anywhere-labs/dsh-agent-bridge',
   },
   {
     id: 'better-sidebar',
@@ -4135,6 +4138,21 @@ const MANAGED_NPM_PLUGINS = [
     category: '界面增强',
     repo: 'https://github.com/omdsh-dev/DSH-better-sidebar',
     official: true, // DeepSeek 官方推荐（它是手动安装项，所以只挂这一枚标签）
+  },
+  {
+    id: 'sidechat',
+    order: 32,
+    npm: '@deepseek-ai/dsh-client-ui-sidechat',
+    name: '侧边对话',
+    subtitle: '@deepseek-ai/dsh-client-ui-sidechat',
+    description: '从当前对话分支出子对话并在右侧栏打开（/side、选区「侧边对话」按钮或快捷键），子对话独立进行、结论可引用回主对话。官方实验包，版本跟随 DSH。',
+    icon: '🔀',
+    category: '会话管理',
+    repo: 'https://github.com/deepseek-ai/deepseek-harness',
+    official: true,
+    // officialDsh：未内置时只装/查 pkg@<当前 DSH 版本>（npm latest 滞后且 peer 锁精确版本）；
+    // 进入 @deepseek-ai/dsh dependencies 转为官方内置后不再显示卡片（启停交给 DSH），拒绝装卸，不强卸 profile 残留副本。
+    officialDsh: true,
   },
   {
     id: 'codex-ui',
@@ -4152,7 +4170,6 @@ const MANAGED_NPM_PLUGINS = [
     order: 38,
     npm: 'dsh-mcp-connector',
     name: 'MCP 连接器',
-    autoInstall: true,
     subtitle: 'dsh-mcp-connector',
     description: '浏览 MCP 连接器市场，管理连接授权、搜索工具与排查连接问题；支持 OAuth、API Key 和 HTTP/stdio。安装插件不会自动授权或连接外部服务。',
     icon: '🔌',
@@ -4206,17 +4223,6 @@ const MANAGED_NPM_PLUGINS = [
     repo: 'https://github.com/MichengAI/dsh-skills-manager',
   },
   {
-    id: 'sidebar-qa',
-    order: 65,
-    npm: 'dsh-sidebar-qa',
-    name: '划线提问',
-    subtitle: 'dsh-sidebar-qa',
-    description: '在对话里划选文本 → 右侧面板内嵌问答：自动开一个同工作区的独立会话，主对话零打断。依赖「增强侧边栏」。',
-    icon: '💬',
-    category: '界面增强',
-    repo: 'https://github.com/ChenRuoT/dsh-sidebar-qa',
-  },
-  {
     id: 'rewind',
     order: 70,
     npm: 'dsh-rewind-plugin',
@@ -4251,6 +4257,17 @@ const MANAGED_NPM_PLUGINS = [
     repo: 'https://github.com/bowenliang123/dsh-context',
     official: true, // DeepSeek 官方推荐（手动安装项）
   },
+  {
+    id: 'browser-cdp',
+    order: 85,
+    npm: 'dsh-browser-cdp',
+    name: 'Agent 浏览器',
+    subtitle: 'dsh-browser-cdp',
+    description: 'DSH 的可见 agent 浏览器：经 CDP 驱动内置 ego 兼容 Chromium，可挂接运行中的 Chrome/Edge/Brave，或走 egolite、Tabbit、Lightpanda、obscura、Moli 通道；34 个 bcdp_* 结构化工具，默认只有 bcdp_help 常驻；实时观察面板支持直接输入，非 CDP 通道按 3 秒轮询同步画面。',
+    icon: '🌐',
+    category: '工具连接',
+    repo: 'https://github.com/drscrewdriver/dsh-browser-cdp',
+  },
 ]
 
 // 插件市场不在上面这份注册表里（它有自己的安装/卸载流程），仓库单独声明一处，卡片与跳转共用。
@@ -4259,7 +4276,7 @@ const PLUGIN_MARKET_REPO = 'https://github.com/dsh-market/dsh-market'
 /**
  * 卡片标题要跳转的 GitHub 仓库（归一化后的 https 地址；没有就返回空串）。
  * 只在注册表与本文件的声明里找，不做任何猜测 —— 拿不到地址的卡片标题保持不可点的纯文本
- * （手机连接随启动器分发、没有公开仓库，就是这种）。
+ * （空串会被 normalizeRepo 归一为空串，标题渲染为不可点的纯文本）。
  */
 function pluginRepoOf(id) {
   const pid = String(id || '')
@@ -4270,7 +4287,7 @@ function pluginRepoOf(id) {
 
 /**
  * 卡片上的归属标签（一枚或多枚，筛选就按 key 算）：
- *   preinstall —— DSHL 预装集合：注册表声明 autoInstall 的那批 + 插件市场 + 手机连接。
+ *   preinstall —— DSHL 预装集合：注册表声明 autoInstall 的那批 + 插件市场。
  *   official   —— DeepSeek 官方推荐：注册表里声明 official 的那几个（插件市场也在内）。
  * key 是筛选依据、label 只给人看：用户把某个预装插件的自动安装关掉后，label 换成中性的状态说明
  * （已关闭自动安装 / 不自动安装 / payload 不可用 / 已关闭），但它**仍然算预装集合成员** ——
@@ -5275,27 +5292,42 @@ async function approveAndRetryPluginEnvFailures() {
   return { ok: true, approved, retried }
 }
 
-/** 拉取 npm 官方源上的最新版本号；失败返回空串（卡片退化为「已安装」，不显示误导性状态）。 */
+/** 拉取 npm 官方源上的目标版本号（普通插件为 latest，officialDsh 为当前 DSH 精确版本）；失败返回空串。 */
 async function resolveNpmVersion(name) {
+  const descriptor = MANAGED_NPM_PLUGINS.find((d) => d.npm === name)
+  const trackDsh = !!(descriptor && descriptor.officialDsh)
+  const targetVersion = trackDsh ? runningDshVersion() : ''
+  // 已内置的不归 DSHL 管理版本：不查 npm，也清掉外置时期缓存的版本号。
+  if (trackDsh && officialDshBundleInfo(name)) {
+    npmVersionCache.delete(name)
+    return ''
+  }
+  // 探测不到当前 DSH 版本时不清缓存去查 latest：只清掉可能残留的异版本缓存，且不记退避（环境就绪即可重查）。
+  if (trackDsh && !targetVersion) {
+    npmVersionCache.delete(name)
+    return ''
+  }
+  const key = trackDsh ? name + '@' + targetVersion : name
   const hit = npmVersionCache.get(name)
-  if (hit && Date.now() - hit.at < NPM_VERSION_TTL_MS) return hit.version
+  const hitUsable = hit && (!trackDsh || hit.version === targetVersion)
+  if (hitUsable && Date.now() - hit.at < NPM_VERSION_TTL_MS) return hit.version
   // 上一轮查询已经失败过：同一个 TTL 内不再自动重试（手点刷新会清掉这个记账）。
-  const triedAt = npmVersionAttemptAt.get(name) || 0
-  if (Date.now() - triedAt < NPM_VERSION_TTL_MS) return hit ? hit.version : ''
-  npmVersionAttemptAt.set(name, Date.now())
+  const triedAt = npmVersionAttemptAt.get(key) || 0
+  if (Date.now() - triedAt < NPM_VERSION_TTL_MS) return hitUsable ? hit.version : ''
+  npmVersionAttemptAt.set(key, Date.now())
   try {
-    const v = await market.verifyNpmPackage(name)
+    const v = trackDsh ? await market.verifyNpmPackage(name, targetVersion) : await market.verifyNpmPackage(name)
     // peerDependencies 与 version 一起缓存：卡片上的门禁预判必须判"即将装的那一版"，
     // 另起一次 npm 查询会留出"查的和装的不一致"的窗口。
     npmVersionCache.set(name, { version: v.version, peerDependencies: v.peerDependencies || {}, at: Date.now() })
-    npmVersionErrors.delete(name) // 恢复了：下次再失败要重新留证
-    npmVersionAttemptAt.delete(name)
+    npmVersionErrors.delete(key) // 恢复了：下次再失败要重新留证
+    npmVersionAttemptAt.delete(key)
     return v.version
   } catch (e) {
     const detail = (e && e.message) || String(e)
     // 每次进插件页都会查一遍：同包同原因只记一次（理由变了或恢复后复发再记），避免一行日志刷满整屏。
-    if (npmVersionErrors.get(name) !== detail) {
-      npmVersionErrors.set(name, detail)
+    if (npmVersionErrors.get(key) !== detail) {
+      npmVersionErrors.set(key, detail)
       log('[plugins] 版本查询失败 ' + name + '：' + detail)
     }
     return ''
@@ -5374,6 +5406,7 @@ async function installAllManagedPlugins() {
   try {
     const targets = []
     for (const d of MANAGED_NPM_PLUGINS) {
+      if (d.officialDsh && officialDshBundleInfo(d.npm)) continue // 已内置的随 DSH 提供，不参与批量安装
       if (market.getState(d.npm).installed) continue
       // 目标版本会被门禁拒绝的，不在这里装、也不代授权：一键安装只做"点一下就能成功"的那批，
       // 需要授权的那张卡片自己带「授权并安装」按钮（风险接受必须由用户单独拍板一次）。
@@ -5945,8 +5978,11 @@ async function runAutoInstallPlugins() {
 // 失败不记账、下次启动再补；停不下服务时整次跳过且不记账（否则"本版本已试过"会让老插件永远卸不掉）。
 // 会话归档已重新纳入注册表（手动安装项），不能再留在这里 —— 否则新版本启动会把它自动卸掉，
 // 与卡片提供的安装/启停语义直接打架。
+// 旧手机连接 dsh-bridge-next 被预装 Agent 接入（@agents-anywhere/dsh-agent-bridge）替换：老机器上残留的旧桥
+// 走同一套退役卸载清掉，避免两套远程桥接并存。
 const RETIRED_NPM_PLUGINS = [
   { id: 'mcp-lens', npm: 'dsh-mcp-lens', name: 'MCP Lens' },
+  { id: 'bridge-next', npm: '@agents-anywhere/dsh-bridge-next', name: '旧手机连接' },
 ]
 let retiredPluginCleanupRunning = false
 let retiredPluginCleanupTried = false // 本次运行是否已经真尝试过（失败后不再每个 tick 重试）
@@ -6058,9 +6094,9 @@ async function maybeRemoveRetiredPlugins() {
  * fail-closed：命令失败、或命令报成功但 compatibility.json 里读不到这一对精确版本 →
  * 一律返回失败，**绝不继续安装**（否则这次失败会被归到"安装失败"，把责任推给插件）。
  */
-async function grantVersionExemptionFor(npmName) {
+async function grantVersionExemptionFor(npmName, expectedTarget) {
   const name = String(npmName || '')
-  const target = (npmVersionCache.get(name) || {}).version || ''
+  const target = expectedTarget ? String(expectedTarget) : ((npmVersionCache.get(name) || {}).version || '')
   const dshVersion = runningDshVersion()
   if (!target) return { ok: false, error: '还没查到 ' + name + ' 的目标版本，先点「检查更新」再来授权' }
   if (!dshVersion) return { ok: false, error: '还没探测到运行中的 dsh 版本，等环境就绪后再授权' }
@@ -6091,13 +6127,28 @@ async function runNpmPluginAction(descriptor, action, opts = {}) {
   if (action === 'install' || action === 'update' || action === 'reinstall') {
     const cur = market.getState(descriptor.npm)
     if (action === 'install' && cur.installed) return { ok: true, already: true }
+    let targetVersion = ''
+    if (descriptor.officialDsh) {
+      if (officialDshBundleInfo(descriptor.npm)) {
+        return { ok: false, error: '「' + descriptor.name + '」已内置于当前 DSH，随 DSH 版本提供，无需单独安装或更新' }
+      }
+      targetVersion = runningDshVersion()
+      if (!targetVersion) {
+        return { ok: false, error: '未探测到当前 DSH 版本，无法确定「' + descriptor.name + '」的配套版本，已中止安装（不会退回 npm latest）' }
+      }
+      await resolveNpmVersion(descriptor.npm)
+    }
     // 「授权并安装/更新」：先落盘豁免再装。授权失败就到此为止 —— 装下去必然被门禁再拒一次，
     // 那次的失败会被归到"安装失败"，让用户以为是插件的问题。
     if (opts.grantExemption) {
-      const granted = await grantVersionExemptionFor(descriptor.npm)
+      const granted = await grantVersionExemptionFor(descriptor.npm, targetVersion)
       if (!granted.ok) return granted
     }
-    const r = await market.installByName(descriptor.npm, { force: true, buildAllowlist: descriptor.buildAllowlist })
+    const r = await market.installByName(descriptor.npm, {
+      force: true,
+      buildAllowlist: descriptor.buildAllowlist,
+      targetVersion: targetVersion || undefined,
+    })
     if (!r.ok) return r
     const afterRows = pluginSwitch.rowIdsForPackage(descriptor.npm)
     const afterCarriers = pluginSwitch.carrierDisableIds(descriptor.npm)
@@ -6125,6 +6176,9 @@ async function runNpmPluginAction(descriptor, action, opts = {}) {
     return { ok: true, version: r.version || '', releaseAge: r.releaseAge || null }
   }
   if (action === 'uninstall') {
+    if (descriptor.officialDsh && officialDshBundleInfo(descriptor.npm)) {
+      return { ok: false, error: '「' + descriptor.name + '」已内置于当前 DSH，不能卸载内置组件；请用开关停用它' }
+    }
     const r = await market.uninstallByName(descriptor.npm)
     if (!r.ok) return r
     // 先记「用户明确卸载」再清理补丁层：补丁层写失败不能把这次卸载降级成失败，
@@ -6137,7 +6191,8 @@ async function runNpmPluginAction(descriptor, action, opts = {}) {
     return { ok: true }
   }
   if (action === 'enable' || action === 'disable') {
-    if (!market.getState(descriptor.npm).installed) return { ok: false, error: '插件尚未安装' }
+    const builtIn = !!(descriptor.officialDsh && officialDshBundleInfo(descriptor.npm))
+    if (!builtIn && !market.getState(descriptor.npm).installed) return { ok: false, error: '插件尚未安装' }
     const r = pluginSwitch.setEnabled(descriptor.npm, action === 'enable')
     if (r.ok) {
       // 启停同样要重启：client 模块由服务端组装，刷新页面卸载不掉已注册的入口。
@@ -6423,11 +6478,16 @@ function buildPluginCatalog(marketState, notes) {
   })
 
   // 推荐插件（npm 分发）——卡片完全数据驱动，新增插件只需改 MANAGED_NPM_PLUGINS。
-  const npmEntries = MANAGED_NPM_PLUGINS.map((d) => {
+  // officialDsh 一旦进入 DSH 安装依赖（官方内置）：整张卡片从列表消失（pluginInventoryCards 的 known 仍含它，
+  // 所以也不会落进「Profile 中的其他插件」），启停交给 DSH 自己的插件页，计数与筛选自然按可见卡片算。
+  const npmEntries = MANAGED_NPM_PLUGINS.filter((d) => !(d.officialDsh && officialDshBundleInfo(d.npm))).map((d) => {
     const raw = market.getState(d.npm)
+    const dshVersion = d.officialDsh ? runningDshVersion() : ''
     // 实际装的版本优先（node_modules）；读不到再退回把依赖范围里的版本号抠出来
     const installedVersion = raw.installedPackageVersion || cleanInstalledVersion(raw.version)
-    const latest = (npmVersionCache.get(d.npm) || {}).version || ''
+    const cachedLatest = (npmVersionCache.get(d.npm) || {}).version || ''
+    // 官方同版本包的「目标版本」必须与当前 DSH 一致：DSH 刚升完级而缓存还是旧版时宁可暂不显示，也不拿旧目标去装。
+    const latest = d.officialDsh ? (dshVersion && cachedLatest === dshVersion ? cachedLatest : '') : cachedLatest
     // 动作忙态（覆盖到服务重启结束）优先于 market 自己的 busy（只覆盖 pnpm 那段）
     const act = String(pluginActionBusy.get(d.id) || '')
     const busy = act || raw.busy || ''
@@ -6487,7 +6547,7 @@ function buildPluginCatalog(marketState, notes) {
         state: gate.state,
         dshVersion: gate.dshVersion,
         targetVersion: latest,
-        peers: gate.peers,
+        peers: gate.peers || [],
       },
       payloadReady: true,
       busy: busy || '',
@@ -7545,6 +7605,29 @@ function dshInstallModulesDirs() {
     const plan = (envReport && envReport.plan) || null
     return plan ? pluginCompat.installModulesDirsFromDshBin(plan.dshBin) : []
   } catch { return [] }
+}
+
+// 官方内置 bundle 探测缓存（5s TTL）：buildPluginCatalog 每次状态推送都跑，不能每次都读两份 JSON。
+const OFFICIAL_DSH_INFO_TTL_MS = 5000
+const officialDshInfoCache = new Map() // npm -> { at, info }
+
+/** 返回非空对象表示该包已被 DSH 安装树携带（官方内置），info.dir 为安装树里的实际包目录；未内置返回 null。 */
+function officialDshBundleInfo(npm) {
+  const key = String(npm || '')
+  const hit = officialDshInfoCache.get(key)
+  if (hit && Date.now() - hit.at < OFFICIAL_DSH_INFO_TTL_MS) return hit.info
+  let info = null
+  try { info = pluginCompat.readShippedBundle(dshInstallModulesDirs(), key) } catch { info = null }
+  officialDshInfoCache.set(key, { at: Date.now(), info })
+  return info
+}
+
+/** 只把「确认由 DSH 安装树携带」的包目录交给 plugin-switch / profile-bundle：普通包绝不借此绕过 dependencies 校验。 */
+function resolveShippedBundleDir(npm) {
+  try {
+    const info = officialDshBundleInfo(npm)
+    return (info && info.dir) || ''
+  } catch { return '' }
 }
 
 function dshPluginCompat() {
@@ -10817,7 +10900,7 @@ function init() {
   })
   // 插件市场（market.js）：把 dshmarket 装进 DSH 的 web profile（dsh plugin add/remove 薄封装）
   market.initMarket({ home: realHome, envDetect, log })
-  pluginSwitch.initPluginSwitch({ home: HOME, log })
+  pluginSwitch.initPluginSwitch({ home: HOME, log, resolveInstallPackageDir: resolveShippedBundleDir })
   // dsh CLI 薄封装：桌面壳登录辅助等仍需往 profile 里装 link: 包（dsh-cli.js）
   dshCli.initCli({ home: realHome, envDetect, log })
   // DSH market 的禁用选择也要落到 patch 层：carrier 插件（如 codex-ui）只关自己的

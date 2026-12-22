@@ -40,7 +40,7 @@ test('插件管理页：定位说明 + 绿色「DSHL 预装」/ 蓝色「官方�
   assert.doesNotMatch(app, /btnOpenDshMarket/, '渲染层不应再有跳转按钮接线')
   assert.match(main, /label: o\.autoInstall \? 'DSHL 预装' : String\(o\.offLabel/, 'DSHL 预装这枚标签应叫「DSHL 预装」')
   assert.match(main, /key: 'official', label: '官方推荐', tone: 'official'/, '官方推荐是第二枚标签')
-  assert.match(main, /id: 'bridge-next',[\s\S]{0,200}?autoInstall: true,/, '手机连接（npm 托管）也是预装集合成员')
+  assert.match(main, /id: 'agent-bridge',[\s\S]{0,200}?autoInstall: true,/, 'Agent 接入（npm 托管）也是预装集合成员')
   assert.match(app, /plugin-badge-preinstall/, 'DSHL 预装标签应渲染绿色胶囊')
   assert.match(app, /plugin-badge-official/, '官方推荐标签要渲染另一种胶囊')
   assert.match(css, /\.plugin-badge-preinstall[^}]*\{[^}]*flex: none;/, '标签应是标题行右端的胶囊（不再跟在包名后面）')
@@ -118,8 +118,12 @@ function pluginRenderHarness(source) {
   }
   el('pluginCards'); el('pluginSummary'); el('pluginEmpty'); el('pluginSearch')
   const win = {}
-  // 只实现本用例要用的两档筛选：'all' 与 'other'（其他档位与分组无关）
-  const pluginMatches = (p, filter) => !(filter === 'other' && (Array.isArray(p.tags) ? p.tags : []).length)
+  // 直接取真 pluginMatches 与真 isProfileInventoryCard，不用简化桩，避免筛选契约改了这里还照旧
+  const invStart = app.indexOf('function isProfileInventoryCard(p) {')
+  const pmStart = app.indexOf('function pluginMatches(p, filter, query) {')
+  const invSrc = app.slice(invStart, app.indexOf('\n}\n', invStart) + 3)
+  const pmSrc = app.slice(pmStart, app.indexOf('\n}\n', pmStart) + 3)
+  const pluginMatches = new Function(invSrc + '\n' + pmSrc + '\nreturn pluginMatches')()
   const factory = new Function('window', 'document', '$', 'pluginMatches', 'renderInstallAll', 'pluginOpBusyNow',
     source.slice(start, end) + '\nreturn { renderPlugins, pluginCardEl, isProfileInventoryCard, pluginGroupHeadEl };')
   // pluginOpBusyNow：profile 写锁桩（本用例只关心分组，锁始终空闲；真实现见 app.js）
@@ -152,12 +156,12 @@ test('Profile 中的其他插件：真跑渲染 —— 清单内先渲染、小�
   assert.match(headText, /不在 DSHL 清单中/, '小标题要一句话说清它们为什么在这儿')
   assert.ok(marked(), '清单外卡片要带 plugin-card-other，清单内卡片不能带')
 
-  // 筛选到「其他」这一档：清单内无标签卡片先渲染，之后才是小标题 + 清单外卡片
-  h.win._pluginFilter = 'other'
+  // 筛选到「其它收录」：只显示非预装、非官方推荐、且非清单外的卡片（本组夹具里只有 codex-ui）
+  h.win._pluginFilter = 'other-curated'
   h.renderPlugins(list, true)
-  assert.deepEqual(kindsOf(), ['codex-ui', 'HEAD', 'profile:dsh-image-gen', 'profile:dsh-mcp-panel'],
-    '「其他」档里清单内无标签卡片在前，标题后只跟清单外卡片')
-  assert.match(h.cards.children[1].children.map((c) => c.textContent).join(' '), /（2）/, '数字跟当前筛选下的可见张数一致')
+  assert.deepEqual(kindsOf(), ['codex-ui'],
+    '「其它收录」只含未挂预装/官方推荐的清单内卡片：预装（含已关闭自动安装）与 profile: 清单外都排除，且无分组小标题')
+  assert.ok(marked(), '换筛选后归属标记不能丢')
   assert.ok(marked(), '换筛选后归属标记不能丢')
 
   // 没有清单外卡片时，一枚标题都不该出现
@@ -244,6 +248,7 @@ test('版本查询失败：同包同原因只留一条日志，恢复后复发�
   let mode = 'age' // age = 报「非精确版本」；net = 报网络错；ok = 成功
   const ctx = {
     npmVersionCache: new Map(),
+    MANAGED_NPM_PLUGINS: [],
     NPM_VERSION_TTL_MS: 10 * 60 * 1000,
     npmVersionErrors: new Map(),
     npmVersionAttemptAt: new Map(),
@@ -418,17 +423,18 @@ test('批量安装：停服务失败时中止，绝不在别人占着依赖树�
   assert.deepEqual(deferCalls, [], '停不下来就一个都别装')
 })
 
-test('推荐插件注册表：十三个 npm 插件 + 通用动作/更新检查', () => {
+test('推荐插件注册表：受管 npm 插件 + 通用动作/更新检查', () => {
   assert.match(main, /const MANAGED_NPM_PLUGINS = \[/, '主进程应有推荐插件注册表')
   for (const npm of [
-    '@agents-anywhere/dsh-bridge-next',
+    '@agents-anywhere/dsh-agent-bridge',
     'dsh-better-sidebar',
     'dsh-mcp-connector',
     '@michengai/dsh-codex-ui',
+    'dsh-browser-cdp',
     '@kenz1117/dsh-ui-usage-billing',
     'dsh-chat-import',
     '@michengai/dsh-skills-manager',
-    'dsh-sidebar-qa',
+    '@deepseek-ai/dsh-client-ui-sidechat',
     'dsh-rewind-plugin',
     'dsh-context',
   ]) {
@@ -456,7 +462,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   const marketRepo = marketRepoMatch[1]
 
   // 2. 注册表自身的形状契约：id / order 唯一，卡片字段齐全
-  assert.equal(registry.length, 12, '推荐插件（npm 分发）应为 12 个（含手机连接、MCP 连接器与 7 个手动项；MCP Lens/电脑操作已摘出）')
+  assert.equal(registry.length, 13, '推荐插件（npm 分发）应为 13 个（4 个默认代装 + 9 个手动项；MCP Lens/电脑操作/划线提问/旧桥接已摘出）')
   assert.equal(new Set(registry.map((d) => d.id)).size, registry.length, '插件 id 必须唯一')
   assert.equal(new Set(registry.map((d) => d.order)).size, registry.length, '卡片顺序 order 必须唯一')
   for (const d of registry) {
@@ -466,8 +472,8 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
     assert.match(d.npm, /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u, `${d.id} 的 npm 包名不合法：${d.npm}`)
     // 标题要跳到 GitHub 发布页：每条推荐插件都得声明仓库，且存的就是归一化形式
     // （不合法/缺失都会被解析成空串，标题就不再可点 —— 这里把它钉成契约，别让卡片悄悄少一个入口）
-    if (d.id !== 'bridge-next') assert.ok(d.repo, `${d.id} 缺少 repo（标题会不可点）`)
-    if (d.id !== 'bridge-next') assert.equal(pluginRepo.normalizeRepo(d.repo), d.repo, `${d.id} 的 repo 应是归一化的 GitHub 仓库地址：${d.repo}`)
+    assert.ok(d.repo, `${d.id} 缺少 repo（标题会不可点）`)
+    assert.equal(pluginRepo.normalizeRepo(d.repo), d.repo, `${d.id} 的 repo 应是归一化的 GitHub 仓库地址：${d.repo}`)
   }
 
   // 3. 真 buildPluginCatalog + 真 pluginCardActions：每个注册项都必须渲染成一张卡片
@@ -516,6 +522,8 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
     // （该分组自己的用例在 tests/plugin-inventory.test.js）。
     pluginInventoryCards: () => [],
     npmVersionCache: new Map(),
+    officialDshBundleInfo: () => officialDshStub,
+    runningDshVersion: () => currentDshVersion,
     semver: { valid: () => true, lt: () => false },
     pluginAutoDeclined: () => false,
     // 「插件没生效」的证据注入点：默认没有（见下面第二个用例）
@@ -523,6 +531,8 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
     activationIssueOf: (name) => (typeof activationStub === 'function' ? activationStub(name) : undefined),
   }
   let activationStub = null
+  let officialDshStub = null
+  let currentDshVersion = '0.3.0-rc.4'
   const names = Object.keys(ctx)
   const build = new Function(...names, src + '\nreturn buildPluginCatalog')(...names.map((k) => ctx[k]))
   const marketArg = { installed: true, busy: '', error: '', version: '1.46.1', lastChange: '' }
@@ -539,26 +549,27 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
     assert.ok(card.icon && card.category && card.description, d.id + ' 卡片缺少图标/分类/说明')
   }
   assert.equal(catalog.find((c) => c.id === 'dshmarket').repo, marketRepo, '插件市场卡片要带上它的仓库')
-  assert.equal(catalog.find((c) => c.id === 'bridge-next').repo, '', '没有仓库的卡片给空串：标题保持不可点')
+  assert.equal(catalog.find((c) => c.id === 'agent-bridge').repo, 'https://github.com/anywhere-labs/dsh-agent-bridge', 'Agent 接入带公开仓库，标题可点击')
   // 排序契约：预装（插件市场 / 手机连接 / 注册表声明 autoInstall 的那批）排前面，手动安装的排后面，
   // 各组内按注册表 order —— 用户一眼看到的就是「默认会给我装什么」。
   assert.deepEqual(catalog.map((c) => c.id), [
     'dshmarket',
-    'bridge-next',
-    'mcp-connector',
+    'agent-bridge',
     'usage-billing',
     'skills-manager',
     'rewind',
     'better-sidebar',
+    'sidechat',
     'codex-ui',
+    'mcp-connector',
     'image-gen',
     'chat-import',
-    'sidebar-qa',
     'archive-manager',
     'context',
+    'browser-cdp',
   ], '卡片顺序应为「预装在前、手动在后」，各组内按 order')
   assert.deepEqual(catalog.filter((c) => !c.preset).map((c) => c.id), [
-    'better-sidebar', 'codex-ui', 'image-gen', 'chat-import', 'sidebar-qa', 'archive-manager', 'context',
+    'better-sidebar', 'sidechat', 'codex-ui', 'mcp-connector', 'image-gen', 'chat-import', 'archive-manager', 'context', 'browser-cdp',
   ], 'preset=false 的应恰好是手动安装的那批')
   assert.equal(catalog.findIndex((c) => !c.preset), catalog.filter((c) => c.preset).length,
     '预装卡片必须全部连续排在前面（不与手动项交错）')
@@ -567,7 +578,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
     assert.equal(card.preset, !!d.autoInstall, d.id + ' 的 preset 应等于注册表声明的 autoInstall（不看运行时状态）')
   }
   assert.equal(catalog.find((c) => c.id === 'dshmarket').preset, true, '插件市场默认开启')
-  assert.equal(catalog.find((c) => c.id === 'bridge-next').preset, true, '手机连接随启动器分发')
+  assert.equal(catalog.find((c) => c.id === 'agent-bridge').preset, true, 'Agent 接入为预装集合成员')
 
   // 3b. 动作忙态：必须让卡片显示"处理中"并收回按钮 —— 这段忙态要一直盖到服务重启结束，
   //     否则卸载/安装的最后 ~10 秒（pnpm 已结束、服务还没回来）卡片看着像什么都没发生。
@@ -586,7 +597,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   // 3c. 「未生效」必须盖过"已开启/已安装"这类清单态：DSH 对 bundle 被跳过 / 行没激活
   //     只写 stderr、服务照常就绪，于是插件市场一直说"重启后生效"、重启永远不改变它。
   ctx.pluginActionBusy.clear()
-  const target = registry.find((d) => d.id !== 'bridge-next')
+  const target = registry.find((d) => d.id !== 'agent-bridge')
   activationStub = (name) => (name === target.npm
     ? { kind: 'inactive', packageName: name, entryId: 'some-entry', detail: 'failed to import', services: [] }
     : undefined)
@@ -596,7 +607,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   assert.equal(issueCard.status.tone, 'warn')
   assert.equal(issueCard.activation, '启动时未激活：failed to import', '卡片要带上原因文案')
   assert.match(issueCard.status.title, /重启不会改变/, 'tooltip 要说清为什么重启没用')
-  assert.equal(issueCatalog.find((c) => c.id === 'bridge-next').activation, '', '没有证据的插件不该被判成未生效')
+  assert.equal(issueCatalog.find((c) => c.id === 'agent-bridge').activation, '', '没有证据的插件不该被判成未生效')
   activationStub = null
   ctx.pluginActionBusy.delete('better-sidebar')
   assert.deepEqual(
@@ -613,39 +624,42 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   assert.match(app, /const installedCount = list\.filter\(\(p\) => p\.installed\)\.length/,
     '右上角计数与置顶分组必须同一个口径，否则「N 个已安装」会和排在上面的卡片数对不上')
 
-  const notInstalled = ['@michengai/dsh-codex-ui', 'dsh-chat-import', 'dsh-sidebar-qa']
+  const notInstalled = ['@michengai/dsh-codex-ui', 'dsh-chat-import']
   for (const npm of notInstalled) installed.delete(npm)
   const mixed = build(marketArg, {})
   assert.deepEqual(mixed.map((c) => c.id), [
     'dshmarket',
-    'bridge-next',
-    'mcp-connector',
+    'agent-bridge',
     'usage-billing',
     'skills-manager',
     'rewind',
     'better-sidebar',
+    'sidechat',
+    'mcp-connector',
     'image-gen',
     'archive-manager',
-    'context', // 手动安装但已装上 → 排在未安装的三张之前（这就是「已安装优先」要的效果）
+    'context', // 手动安装但已装上 → 排在未安装的两张之前（这就是「已安装优先」要的效果）
+    'browser-cdp',
     'codex-ui',
     'chat-import',
-    'sidebar-qa',
   ], '已安装的在前；已安装组内「预装 → 手动」，未安装组内同样')
   const installedCount = mixed.filter((c) => c.installed).length
-  assert.equal(installedCount, 10, '这组夹具里应有 10 个已安装（含 MCP 连接器；电脑操作已移出管理）')
+  assert.equal(installedCount, 12, '这组夹具里应有 12 个已安装（14 张卡减 2 个未安装）')
   assert.equal(mixed.findIndex((c) => !c.installed), installedCount,
     '已安装卡片必须全部连续排在未安装之前（不与未安装项交错）')
 
   // 3e. 归属标签：一枚插件可以挂多枚（key 是筛选依据，label 只给人看）
   const tagKeys = (id) => catalog.find((c) => c.id === id).tags.map((t) => t.key)
   assert.deepEqual(tagKeys('dshmarket'), ['preinstall', 'official'], '插件市场：DSHL 预装 + 官方推荐 两枚都有')
-  assert.deepEqual(tagKeys('bridge-next'), ['preinstall'], '手机连接：只有 DSHL 预装')
+  assert.deepEqual(tagKeys('agent-bridge'), ['preinstall'], 'Agent 接入：只有 DSHL 预装')
   assert.deepEqual(tagKeys('usage-billing'), ['preinstall'])
   assert.deepEqual(tagKeys('better-sidebar'), ['official'], '增强侧边栏是手动安装项，只挂官方推荐')
+  assert.deepEqual(tagKeys('sidechat'), ['official'], '侧边对话是官方包的手动安装项，只挂官方推荐')
   assert.deepEqual(tagKeys('context'), ['official'], '上下文洞察同上')
-  for (const id of ['codex-ui', 'chat-import', 'sidebar-qa', 'image-gen', 'archive-manager']) {
-    assert.deepEqual(tagKeys(id), [], id + '：两枚标签都不带（落进「其他」）')
+  for (const id of ['codex-ui', 'chat-import', 'image-gen', 'archive-manager', 'browser-cdp']) {
+    assert.deepEqual(tagKeys(id), [], id + '：两枚归属标签都不带（落进「其它收录」与「全部」，不进预装/官方推荐）')
   }
+  assert.deepEqual(tagKeys('mcp-connector'), [], 'MCP 连接器移出预装后不挂任何标签，落进「其它收录」')
   for (const card of catalog) {
     for (const t of card.tags) assert.ok(t.key && t.label && t.tone, card.id + ' 的标签缺少 key/label/tone')
   }
@@ -662,12 +676,11 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   // 4. 真 pendingAutoInstallPlugins：默认代装集合 = 注册表里 autoInstall 的那批，且只挑缺失的
   const autoIds = registry.filter((d) => d.autoInstall).map((d) => d.id)
   assert.deepEqual(autoIds, [
-    'bridge-next',
-    'mcp-connector',
+    'agent-bridge',
     'usage-billing',
     'skills-manager',
     'rewind',
-  ], '默认代装集合应保持稳定（手机连接 + MCP 连接器 + 用量与计费 / 技能管理 / 对话回退）')
+  ], '默认代装集合应保持稳定（Agent 接入 + 用量与计费 / 技能管理 / 对话回退，不含 MCP 连接器）')
   for (const d of registry.filter((x) => x.autoInstall)) {
     const card = catalog.find((c) => c.id === d.id)
     assert.deepEqual(card.tags.map((t) => t.label), ['DSHL 预装'], d.id + ' 卡片应标「DSHL 预装」')
@@ -676,8 +689,8 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
 
   const pendSrc = sliceFn('function pluginSetupSelected(id) {', '\n}\n') +
     sliceFn('function pendingAutoInstallPlugins() {', '\n}\n')
-  // 缺失集合里故意混入手动安装项（划线提问 / Codex 风格界面）：它们不得进入代装队列
-  const missing = new Set(['dsh-sidebar-qa', '@michengai/dsh-codex-ui', 'dsh-rewind-plugin'])
+  // 缺失集合里故意混入手动安装项（MCP 连接器 / 增强侧边栏 / Codex 风格界面）：它们不得进入代装队列
+  const missing = new Set(['dsh-mcp-connector', 'dsh-better-sidebar', '@michengai/dsh-codex-ui', 'dsh-rewind-plugin'])
   const pendCtx = {
     Config: ctx.Config,
     MANAGED_NPM_PLUGINS: registry,
@@ -692,16 +705,45 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   const declinedPending = new Function(...pendNames, pendSrc + '\nreturn pendingAutoInstallPlugins')(...pendNames.map((k) => declinedCtx[k]))
   assert.deepEqual(declinedPending().map((d) => d.id), [], '手动卸载过的插件不应再自动补装')
 
-  ctx.Config.pluginSetupSelectedIds = ['mcp-connector']
-  assert.deepEqual(pending(), [], '未选的回退插件缺失也不能加入补装队列')
+  ctx.Config.pluginSetupSelectedIds = ['usage-billing']
+  assert.deepEqual(pending(), [], '选中的用量与计费已装、未选的回退插件缺失，都不能加入补装队列')
   const selectedCatalog = build(marketArg, {})
-  assert.equal(selectedCatalog.find((c) => c.id === 'mcp-connector').autoInstall, true)
-  for (const id of ['dshmarket', 'bridge-next', 'usage-billing', 'skills-manager', 'rewind']) {
+  assert.equal(selectedCatalog.find((c) => c.id === 'usage-billing').autoInstall, true)
+  for (const id of ['dshmarket', 'agent-bridge', 'skills-manager', 'rewind']) {
     const card = selectedCatalog.find((c) => c.id === id)
     assert.equal(card.autoInstall, false, id + ' 未勾选不能显示自动安装开启')
     assert.equal(card.preset, true, id + ' 仍保留预装归属')
   }
+  const mcpCard = selectedCatalog.find((c) => c.id === 'mcp-connector')
+  assert.equal(mcpCard.preset, false, 'MCP 连接器不再属于预装集合')
+  assert.equal(mcpCard.autoInstall, false, 'MCP 连接器不自动安装')
+  assert.deepEqual(mcpCard.tags, [], 'MCP 连接器不带 DSHL 预装标签')
+  // 直接拿真筛选函数验证 mcpCard 落到「其它收录」，不进「DSHL 预装」与「DeepSeek 官方推荐」
+  const invAt = app.indexOf('function isProfileInventoryCard(p) {')
+  const pmAt = app.indexOf('function pluginMatches(p, filter, query) {')
+  const matchesReal = new Function(
+    app.slice(invAt, app.indexOf('\n}\n', invAt) + 3) + '\n' + app.slice(pmAt, app.indexOf('\n}\n', pmAt) + 3) + '\nreturn pluginMatches',
+  )()
+  assert.equal(matchesReal(mcpCard, 'other-curated', ''), true, 'MCP 连接器卡片命中「其它收录」')
+  assert.equal(matchesReal(mcpCard, 'preinstall', ''), false, 'MCP 连接器卡片不命中「DSHL 预装」')
+  assert.equal(matchesReal(mcpCard, 'official', ''), false, 'MCP 连接器卡片不命中「DeepSeek 官方推荐」')
+  const cdpCard = catalog.find((c) => c.id === 'browser-cdp')
+  assert.equal(cdpCard.preset, false, 'Agent 浏览器为手动安装项')
+  assert.equal(cdpCard.autoInstall, false, 'Agent 浏览器不自动安装')
+  assert.deepEqual(cdpCard.tags, [], 'Agent 浏览器不带预装/官方推荐标签')
+  assert.equal(matchesReal(cdpCard, 'other-curated', ''), true, 'Agent 浏览器卡片命中「其它收录」')
+  assert.equal(matchesReal(cdpCard, 'preinstall', ''), false, 'Agent 浏览器卡片不命中「DSHL 预装」')
+  assert.equal(matchesReal(cdpCard, 'official', ''), false, 'Agent 浏览器卡片不命中「DeepSeek 官方推荐」')
+  ctx.Config.pluginSetupSelectedIds = ['mcp-connector']
+  assert.equal(build(marketArg, {}).find((c) => c.id === 'mcp-connector').autoInstall, false, '即使旧配置里勾过 mcp-connector，手动项也不会显示自动安装开启')
   ctx.Config.pluginSetupSelectedIds = null
+
+  // 首装向导与「预装插件选择」清单（pluginSetupPlugins）同步收敛为 5 项，不再包含 MCP 连接器
+  const setupFnSrc = sliceFn('function pluginSetupPlugins() {', '\n}\n')
+  const setupPlugins = new Function('MANAGED_NPM_PLUGINS', 'market', setupFnSrc + '\nreturn pluginSetupPlugins')(registry, { PLUGIN_NAME: 'dshmarket' })
+  const setupList = setupPlugins()
+  assert.deepEqual(setupList.map((p) => p.id), ['dshmarket', 'agent-bridge', 'usage-billing', 'skills-manager', 'rewind'],
+    '首装与预装选择清单应为五项（插件市场 + 4 个 autoInstall），MCP 连接器已移出')
 })
 
 test('点插件标题 → 系统默认浏览器打开它的 GitHub 发布页（渲染层只发 id，地址在主进程拼）', () => {
@@ -724,14 +766,16 @@ test('点插件标题 → 系统默认浏览器打开它的 GitHub 发布页（�
   assert.match(css, /button\.plugin-name:hover/, '可点标题要有 hover 反馈')
 })
 
-test('筛选按钮：六档单选（全部 / DSHL 预装 / DeepSeek 官方推荐 / 其他 / 已安装 / 未安装），默认全部', () => {
-  for (const f of ['all', 'preinstall', 'official', 'other', 'installed', 'available']) {
+test('筛选按钮：六档单选（全部 / DSHL 预装 / DeepSeek 官方推荐 / 其它收录 / 已安装 / 未安装），默认全部', () => {
+  for (const f of ['all', 'preinstall', 'official', 'other-curated', 'installed', 'available']) {
     assert.match(html, new RegExp('data-plugin-filter="' + f + '"'), '筛选按钮缺少 ' + f)
   }
+  assert.doesNotMatch(html, /data-plugin-filter="other"/, '旧「其他」筛选键已退役')
+  assert.doesNotMatch(html, /data-plugin-filter="curated"/, '上一版「DSHL 收录」筛选键已替换为 other-curated')
   assert.match(html, /class="chip checked" data-plugin-filter="all">全部</, '默认（未点击前）选中的是「全部」')
   assert.match(html, /data-plugin-filter="preinstall">DSHL 预装</, '预装筛选按钮文案应为「DSHL 预装」')
   assert.match(html, /data-plugin-filter="official">DeepSeek 官方推荐</, '官方推荐筛选按钮文案')
-  assert.match(html, /data-plugin-filter="other">其他</, '「其他」按钮文案')
+  assert.match(html, /data-plugin-filter="other-curated">其它收录</, '「其它收录」按钮文案')
   assert.ok(html.indexOf('id="pluginFilters"') < html.indexOf('id="pluginSearch"'), '筛选按钮组要排在搜索框之前')
   // 工具栏单行布局：筛选（左）+ 搜索（中，弹性宽度）+ 操作按钮（贴右）；窄窗口自动换行
   assert.ok(html.indexOf('id="pluginSearch"') < html.indexOf('class="plugin-toolbar-actions"'),
@@ -742,22 +786,29 @@ test('筛选按钮：六档单选（全部 / DSHL 预装 / DeepSeek 官方推荐
     '操作按钮在同一行贴右对齐')
   assert.match(css, /\.plugin-filter-sep \{/, '标签维与安装状态维之间要有分隔，免得读成一串同义选项')
 
-  // 跑真 pluginMatches：六档筛选语义逐条核对
+  // 跑真 pluginMatches（连同真 isProfileInventoryCard）：六档筛选语义逐条核对
   const start = app.indexOf('function pluginMatches(p, filter, query) {')
   assert.ok(start > 0, '找不到 pluginMatches')
-  const matches = new Function(app.slice(start, app.indexOf('\n}\n', start) + 3) + '\nreturn pluginMatches')()
+  const invStart = app.indexOf('function isProfileInventoryCard(p) {')
+  const src = app.slice(invStart, app.indexOf('\n}\n', invStart) + 3) + '\n' + app.slice(start, app.indexOf('\n}\n', start) + 3)
+  const matches = new Function(src + '\nreturn pluginMatches')()
   const P = (over) => Object.assign({ name: 'pkg', subtitle: '', description: '', id: 'pkg', category: '' }, over)
   const both = P({ installed: true, tags: [{ key: 'preinstall' }, { key: 'official' }] })
   const officialOnly = P({ installed: false, tags: [{ key: 'official' }] })
   const presetOff = P({ installed: false, tags: [{ key: 'preinstall', tone: 'muted' }] })
   const bare = P({ installed: false, tags: [] })
+  const inventoryCard = P({ id: 'profile:foo', installed: true, tags: [] })
   assert.equal(matches(both, 'all', ''), true, '「全部」不过滤')
   assert.equal(matches(both, 'preinstall', ''), true)
   assert.equal(matches(both, 'official', ''), true, '一枚插件能同时命中两档标签筛选')
-  assert.equal(matches(both, 'other', ''), false, '带标签的不进「其他」')
+  assert.equal(matches(both, 'other-curated', ''), false, '预装项归「DSHL 预装」，不进「其它收录」')
+  assert.equal(matches(officialOnly, 'other-curated', ''), false, '官方推荐归「DeepSeek 官方推荐」，不进「其它收录」')
+  assert.equal(matches(presetOff, 'other-curated', ''), false, '已关闭自动安装的预装项 key 仍是 preinstall，不进「其它收录」')
+  assert.equal(matches(bare, 'other-curated', ''), true, '无标签的手动收录项属于「其它收录」')
+  assert.equal(matches(inventoryCard, 'other-curated', ''), false, '「Profile 中的其他插件」未收录，不进「其它收录」')
+  assert.equal(matches(inventoryCard, 'all', ''), true, '「全部」仍包含清单外卡片')
   assert.equal(matches(officialOnly, 'preinstall', ''), false, '官方推荐 ≠ DSHL 预装')
   assert.equal(matches(presetOff, 'preinstall', ''), true, '关掉自动安装的仍算 DSHL 预装成员')
-  assert.equal(matches(bare, 'other', ''), true, '「其他」= 两枚标签都不带')
   assert.equal(matches(officialOnly, 'installed', ''), false, '安装状态档照旧')
   // 口径必须与右上角「N 个已安装」一致：enabled 但没装（手机连接 payload 缺失）不算已安装
   const enabledOnly = P({ installed: false, enabled: true, tags: [] })
@@ -911,7 +962,7 @@ test('旧设置页/恢复页插件入口已迁出，避免双份维护', () => {
   assert.doesNotMatch(html, /id="btnRemoteConnect"/, '设置页不应再保留远程连接行')
   assert.doesNotMatch(html, /id="btnRecoveryMarket"/, '恢复页不应再保留插件修复行')
 })
-test('默认代装：用量与计费 / 技能管理 / 对话回退随启动器自动装；界面类、会话导入、上下文洞察、图像生成、会话归档保持手动；电脑操作已移出管理；MCP Lens 已摘出注册表', () => {
+test('默认代装：Agent 接入 / 用量与计费 / 技能管理 / 对话回退随启动器自动装；其余手动项不自动装；电脑操作、划线提问、旧桥接已移出管理', () => {
   assert.match(main, /pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: \{\}/, '配置应有自动安装与退役清理记账字段')
   assert.match(main, /function pluginAutoDeclined\(id\)/, '应有「用户卸载过」记忆查询')
   assert.match(main, /function notePluginAutoDeclined\(id, declined\)/, '应有「用户卸载过」记账写入')
@@ -921,17 +972,25 @@ test('默认代装：用量与计费 / 技能管理 / 对话回退随启动器�
   assert.doesNotMatch(main, /npm: 'dsh-better-sidebar',\n    name: '增强侧边栏',\n    autoInstall: true,/, '增强侧边栏改为手动安装')
   assert.match(main, /npm: '@kenz1117\/dsh-ui-usage-billing',\n    name: '用量与计费',\n    autoInstall: true,/, '用量与计费应默认代装')
   assert.match(main, /npm: '@michengai\/dsh-skills-manager',\n    name: '技能管理',\n    autoInstall: true,/, '技能管理应默认代装')
-  // 会话归档 / 图像生成：进注册表但保持手动；电脑操作已移出注册表并列入忽略清单；MCP Lens 仍退役
+  // 会话归档 / 图像生成：进注册表但保持手动；电脑操作 / 划线提问已移出注册表并列入忽略清单；MCP Lens 仍退役
   const regOnly = main.slice(main.indexOf('const MANAGED_NPM_PLUGINS = ['), main.indexOf('\n]\n', main.indexOf('const MANAGED_NPM_PLUGINS = [')) + 3)
   assert.doesNotMatch(regOnly, /dsh-mcp-lens/, 'MCP Lens 已退役，不应再留在推荐插件注册表里')
+  assert.match(regOnly, /npm: '@agents-anywhere\/dsh-agent-bridge',\n    name: 'Agent 接入',\n    autoInstall: true,/, 'Agent 接入应默认代装')
+  assert.doesNotMatch(regOnly, /@agents-anywhere\/dsh-bridge-next/, '旧桥接已移出注册表，进入退役卸载')
+  assert.match(regOnly, /npm: 'dsh-browser-cdp',\n    name: 'Agent 浏览器',/, 'Agent 浏览器应进注册表')
+  assert.doesNotMatch(regOnly, /npm: 'dsh-browser-cdp',\n    name: 'Agent 浏览器',\n    autoInstall: true,/, 'Agent 浏览器保持手动安装')
   assert.doesNotMatch(regOnly, /dsh-computer-use-win/, '电脑操作已移出注册表，不再由 DSHL 管理')
-  assert.match(main, /IGNORED_NPM_PLUGINS = new Set\(\['dsh-computer-use-win'\]\)/,
-    '电脑操作要进忽略清单：插件页不展示、未生效提示不计入')
+  assert.doesNotMatch(regOnly, /dsh-sidebar-qa/, '划线提问已移出注册表，不再由 DSHL 管理')
+  assert.match(main, /IGNORED_NPM_PLUGINS = new Set\(\['dsh-computer-use-win', 'dsh-sidebar-qa'\]\)/,
+    '电脑操作与划线提问要进忽略清单：推荐卡片不展示、未生效提示不计入')
   assert.match(regOnly, /npm: 'dsh-image-gen',\n    name: '图像生成',/, '图像生成应进注册表')
   assert.doesNotMatch(regOnly, /npm: 'dsh-image-gen',\n    name: '图像生成',\n    autoInstall: true,/, '图像生成应保持手动安装')
   assert.match(regOnly, /npm: '@michengai\/dsh-archive-manager',\n    name: '会话归档',/, '会话归档应重新进注册表')
   assert.doesNotMatch(regOnly, /npm: '@michengai\/dsh-archive-manager',\n    name: '会话归档',\n    autoInstall: true,/, '会话归档应保持手动安装')
-  assert.doesNotMatch(main, /npm: 'dsh-sidebar-qa',\n    name: '划线提问',\n    autoInstall: true,/, '划线提问改为手动安装（依赖增强侧边栏）')
+  assert.match(regOnly, /npm: '@deepseek-ai\/dsh-client-ui-sidechat',\n    name: '侧边对话',/, '侧边对话应进注册表')
+  assert.doesNotMatch(regOnly, /npm: '@deepseek-ai\/dsh-client-ui-sidechat',\n    name: '侧边对话',\n    autoInstall: true,/, '侧边对话保持手动安装，不默认代装')
+  assert.match(regOnly, /id: 'sidechat',[\s\S]{0,1200}?officialDsh: true,/, '侧边对话声明 officialDsh（跟随 DSH 版本 + 内置后自动改管启停）')
+  assert.equal((regOnly.match(/officialDsh: true/g) || []).length, 1, '当前只有侧边对话声明 officialDsh')
   assert.match(main, /npm: 'dsh-rewind-plugin',\n    name: '对话回退',\n    autoInstall: true,/, '对话回退应默认代装')
   assert.doesNotMatch(main, /npm: 'dsh-chat-import',\n    name: '会话导入',\n    autoInstall: true,/, '会话导入保持手动安装')
   assert.doesNotMatch(main, /npm: '@michengai\/dsh-codex-ui',\n    name: 'Codex 风格界面',\n    autoInstall: true,/, 'Codex 风格界面默认不安装（只进插件页）')
@@ -1114,6 +1173,7 @@ test('退役插件：注册表摘掉的同时，老用户机器上残留的实�
   const regStart = main.indexOf('const MANAGED_NPM_PLUGINS = [')
   const regText = main.slice(regStart, main.indexOf('\n]\n', regStart) + 3)
   assert.doesNotMatch(regText, /dsh-mcp-lens/, 'MCP Lens 不应再出现在预装插件注册表里')
+  assert.doesNotMatch(regText, /@agents-anywhere\/dsh-bridge-next/, '旧桥接不应再出现在预装插件注册表里')
   assert.match(regText, /@michengai\/dsh-archive-manager/, '会话归档已改为手动项，应留在注册表里')
 
   // 2) 退役清单必须点名 MCP Lens（老用户的 profile 里已经装过它，摘卡片不等于卸载）
@@ -1123,7 +1183,7 @@ test('退役插件：注册表摘掉的同时，老用户机器上残留的实�
   const retiredEnd = main.indexOf('\n]\n', retiredStart) + 3
   assert.ok(retiredStart > start && retiredEnd > retiredStart, '找不到 RETIRED_NPM_PLUGINS 字面量')
   const retired = new Function(main.slice(retiredStart, retiredEnd) + '; return RETIRED_NPM_PLUGINS')()
-  assert.deepEqual(retired.map((d) => d.npm), ['dsh-mcp-lens'], '退役清单应只包含 MCP Lens')
+  assert.deepEqual(retired.map((d) => d.npm), ['dsh-mcp-lens', '@agents-anywhere/dsh-bridge-next'], '退役清单应包含 MCP Lens 与被替换的旧桥接')
   for (const d of retired) assert.ok(d.id && d.name, '退役项要带 id/name（日志与提示要说人话）')
 
   // 3) 触发点与默认代装同一批：启动 / 环境装好 / 服务就绪（onTick）
@@ -1136,8 +1196,8 @@ test('退役插件：注册表摘掉的同时，老用户机器上残留的实�
   assert.ok(end > start, '找不到 maybeRemoveRetiredPlugins 结尾')
   const fnSrc = main.slice(start, end)
   const calls = { uninstalls: [], applied: [] }
-  const installed = new Set(['@michengai/dsh-archive-manager', 'dsh-mcp-lens', 'dsh-chat-import'])
-  const Config = { pluginRetiredCleanupVersion: '', pluginAutoDeclined: { 'mcp-lens': true }, pluginNotes: { 'mcp-lens': '旧备注' } }
+  const installed = new Set(['@michengai/dsh-archive-manager', 'dsh-mcp-lens', '@agents-anywhere/dsh-bridge-next', 'dsh-chat-import'])
+  const Config = { pluginRetiredCleanupVersion: '', pluginAutoDeclined: { 'mcp-lens': true, 'bridge-next': true }, pluginNotes: { 'mcp-lens': '旧备注', 'bridge-next': '旧桥备注' } }
   const ctx = {
     SELF_TEST: false,
     Config,
@@ -1166,13 +1226,15 @@ test('退役插件：注册表摘掉的同时，老用户机器上残留的实�
   const names = Object.keys(ctx)
   const api = new Function(...names, fnSrc + '\nreturn { maybeRemoveRetiredPlugins, pendingRetiredPlugins }')(...names.map((k) => ctx[k]))
 
-  assert.deepEqual(api.pendingRetiredPlugins().map((d) => d.npm), ['dsh-mcp-lens'], '只有仍在退役清单里的包进清理队列（会话归档已改为手动项，不再被自动卸）')
+  assert.deepEqual(api.pendingRetiredPlugins().map((d) => d.npm), ['dsh-mcp-lens', '@agents-anywhere/dsh-bridge-next'], '只有仍在退役清单里的已装包进清理队列（会话归档已改为手动项，不再被自动卸）')
   await api.maybeRemoveRetiredPlugins()
-  assert.deepEqual(calls.uninstalls, ['dsh-mcp-lens'], '只卸 MCP Lens；会话归档和其它已装插件都不碰')
+  assert.deepEqual(calls.uninstalls, ['dsh-mcp-lens', '@agents-anywhere/dsh-bridge-next'], '卸 MCP Lens 与旧桥接；会话归档和其它已装插件都不碰')
   assert.equal(calls.applied.length, 1, '卸完只重启一次服务')
   assert.equal(Config.pluginRetiredCleanupVersion, '1.4.6', '清理成功应记账')
   assert.equal('mcp-lens' in Config.pluginAutoDeclined, false, '退役插件的「不再自动安装」死键应清掉')
   assert.equal('mcp-lens' in Config.pluginNotes, false, '退役插件的卡片备注死键应清掉')
+  assert.equal('bridge-next' in Config.pluginAutoDeclined, false, '旧桥接的「不再自动安装」死键也应清掉')
+  assert.equal('bridge-next' in Config.pluginNotes, false, '旧桥接的备注死键也应清掉')
 
   await api.maybeRemoveRetiredPlugins()
   assert.equal(calls.applied.length, 1, '同一版本内不应重复清理')
