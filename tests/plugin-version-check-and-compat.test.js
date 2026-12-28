@@ -110,6 +110,28 @@ test('market.verifyNpmPackage：官方源 429/5xx 自动回退 npmmirror，404 �
   }
 })
 
+test('market.verifyNpmPackage：Electron net.fetch 空 url 不应误判为跨源跳转', async () => {
+  const prevFetch = globalThis.fetch
+  try {
+    const body = Buffer.from(JSON.stringify({ name: 'dshmarket', version: '1.99.0', dsh: { bundle: { patch: './p.yml' } } }))
+    globalThis.fetch = async () => ({
+      status: 200, url: '', redirected: false,
+      headers: { get: () => String(body.length) },
+      arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+    })
+    const ok = await market.verifyNpmPackage('dshmarket')
+    assert.equal(ok.version, '1.99.0')
+
+    globalThis.fetch = async () => ({
+      status: 200, url: 'https://evil.example/dshmarket', redirected: true,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    })
+    await assert.rejects(() => market.verifyNpmPackage('dshmarket'), /redirect escaped allowed origin/)
+  } finally {
+    globalThis.fetch = prevFetch
+  }
+})
+
 test('market.resolveInstallRegistries：默认走 npmmirror→官方回退，私有源绝不回退公网镜像', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dshl-reg-'))
   try {

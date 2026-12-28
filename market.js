@@ -257,7 +257,11 @@ function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeout
           err.transient = res.status === 429 || res.status >= 500
           throw err
         }
-        const finalOrigin = (() => { try { return new URL(res.url).origin } catch { return '' } })()
+        // Electron net.fetch 成功响应可能没有 url（Chromium 实现）；请求已校验 origin 且 redirect:'error' 禁止跳转，url 为空时回落到请求地址。
+        const finalOrigin = (() => {
+          if (res.url) { try { return new URL(res.url).origin } catch { return '' } }
+          return res.redirected ? '' : parsed.origin
+        })()
         if (allowedOrigin && finalOrigin !== allowedOrigin) throw new Error('redirect escaped allowed origin')
         return res.arrayBuffer().then((buf) => {
           if (buf.byteLength > maxBytes) throw new Error('response too large')
