@@ -98,19 +98,25 @@ function render() {
   }
   if ((!sidebarCollapsed || consoleOpen) && actionsExpanded) setActionsExpanded(false);
 
-  // 重启 DSH 按钮：与控制台同源（未运行=启动 / 运行中=重启）。启停/交接/重启期间禁用并显示进度文案，
-  // 避免连点出第二条流程；失败态由 flashRestartError 短时接管（此间不覆盖）。
+  // 重启 DSH 按钮：与控制台同源（未运行=启动 / 运行中=重启）。启停/交接/重启/插件安装期间禁用并显示进度文案，
+  // 避免连点出第二条流程或撞 profile 写锁；失败态由 flashRestartError 短时接管（此间不覆盖）。
   const btnRestart = $('btnRestart');
   if (btnRestart && !restartErrTimer) {
     const phase = state.service || 'ready';
-    const busy = phase === 'starting' || phase === 'stopping' || phase === 'restarting';
+    const pluginBusy = !!(state.pluginBusy || state.pluginSetupRunning);
+    const busy = phase === 'starting' || phase === 'stopping' || phase === 'restarting' || pluginBusy;
     btnRestart.disabled = busy;
     setRestartLabel(busy
-      ? (phase === 'stopping' ? '停止中…' : phase === 'restarting' ? '重启中…' : '启动中…')
+      ? (phase === 'stopping' ? '停止中…'
+        : phase === 'restarting' ? '重启中…'
+          : phase === 'starting' ? '启动中…'
+            : '装插件中…')
       : (phase === 'stopped' ? '启动' : '重启'));
-    btnRestart.title = phase === 'stopped'
-      ? '启动 DSH 服务'
-      : '重启 DSH 服务（停止 → 启动 → 刷新窗口；会中断正在跑的会话）';
+    btnRestart.title = pluginBusy
+      ? '正在安装或变更插件，期间暂缓启动；完成后会自动启动或恢复 DSH 服务'
+      : (phase === 'stopped'
+        ? '启动 DSH 服务'
+        : '重启 DSH 服务（停止 → 启动 → 刷新窗口；会中断正在跑的会话）');
   }
   const titleOnly = $('titleOnly');
   const titleText = $('titleText');
@@ -177,6 +183,7 @@ const RESTART_ERR_TEXT = {
   blocked: '端口被其他程序占用：已打开 DSHL 控制台，可一键换端口',
   'start-failed': '服务启动失败：打开 DSHL 控制台查看日志',
   busy: '服务正在停止或交接中：请稍候再试',
+  'profile-busy': '正在安装插件，完成后会自动启动服务',
 };
 
 // 文案写在按钮内的 span 上（图标是 SVG，不能被 textContent 冲掉）
@@ -193,10 +200,10 @@ function parseResult(raw) {
 function flashRestartError(reason) {
   const btn = $('btnRestart');
   if (!btn) return;
-  // busy 不是失败（另一个停止/交接流程在途）：只提示稍候，不染红
-  const soft = reason === 'busy';
+  // busy / profile-busy 不是失败（另一个停止/交接或插件安装流程在途）：只提示稍候，不染红
+  const soft = reason === 'busy' || reason === 'profile-busy';
   if (!soft) btn.classList.add('failed');
-  setRestartLabel(soft ? '请稍候' : '重启失败', btn);
+  setRestartLabel(reason === 'profile-busy' ? '装插件中' : (soft ? '请稍候' : '重启失败'), btn);
   btn.title = RESTART_ERR_TEXT[reason] || '重启失败：打开 DSHL 控制台查看日志';
   btn.disabled = true;
   if (restartErrTimer) clearTimeout(restartErrTimer);

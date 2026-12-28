@@ -49,11 +49,21 @@
     </div>
   </aside>
 
-  <!-- 插件变更提示条：装了/卸了插件但还没重启时显示，点右侧按钮立即重启 -->
-  <div id="pendingRestartBar" class="pending-bar hidden" role="status">
-    <span class="pending-bar-dot" aria-hidden="true"></span>
-    <span class="pending-bar-text" id="pendingRestartText"></span>
-    <button class="btn primary sm" id="btnApplyRestart" title="立即重启 DSH 服务并刷新页面">立即重启</button>
+  <!-- 内容区顶部横幅栈：插件变更待重启提示 + 预装插件安装进度（两栏均按需显隐，互不重叠） -->
+  <div id="consoleTopBars" class="console-top-bars">
+    <!-- 插件变更提示条：装了/卸了插件但还没重启时显示，点右侧按钮立即重启 -->
+    <div id="pendingRestartBar" class="pending-bar hidden" role="status">
+      <span class="pending-bar-dot" aria-hidden="true"></span>
+      <span class="pending-bar-text" id="pendingRestartText"></span>
+      <button class="btn primary sm" id="btnApplyRestart" title="立即重启 DSH 服务并刷新页面">立即重启</button>
+    </div>
+    <!-- 预装/批量插件安装进行中提示条：跨页面可见，离开向导页后也能随时查看进度或跳过 -->
+    <div id="pluginSetupBar" class="pending-bar plugin-setup-bar hidden" role="status" aria-live="polite">
+      <span class="pending-bar-dot" aria-hidden="true"></span>
+      <span class="pending-bar-text" id="pluginSetupBarText">正在安装预装插件…</span>
+      <button class="btn sm" id="btnPluginSetupView" type="button" title="回到预装插件安装进度页">查看进度</button>
+      <button class="btn sm" id="btnPluginSetupCancel" type="button" title="跳过剩余预装插件并直接启动 DSH（之后可在插件管理页随时安装）">跳过并直接启动</button>
+    </div>
   </div>
 
   <div id="consoleToast" class="console-toast hidden" role="status" aria-live="polite"></div>
@@ -255,7 +265,16 @@
         <button class="btn wizard-main-btn" id="btnWizardPluginsSkip" disabled>跳过插件安装</button>
       </div>
       <div id="wizardPluginProgress" class="progress hidden"><div id="wizardPluginBar" class="progress-bar"></div></div>
+      <div id="wizardPluginMeta" class="wizard-plugin-meta hidden">
+        <span id="wizardPluginElapsed">已用时 0:00</span>
+        <span id="wizardPluginDetail" class="wizard-plugin-detail"></span>
+      </div>
       <div id="wizardPluginStatus" class="wizard-plugin-status" role="status" aria-live="polite">正在读取首次设置状态…</div>
+      <div id="wizardPluginActions" class="wizard-actions hidden">
+        <button class="btn sm" id="btnWizardPluginLog" type="button">查看安装日志</button>
+        <button class="btn sm danger" id="btnWizardPluginsCancel" type="button" title="跳过剩余预装插件，直接启动 DSH；之后可在「插件管理」页随时安装">跳过插件，直接启动 DSH</button>
+      </div>
+      <pre id="wizardPluginLog" class="wizard-plugin-log hidden"></pre>
       <button class="btn sm wizard-skip" id="btnWizardPluginsMain">先去通用页查看状态</button>
       <button class="btn sm wizard-skip hidden" id="btnWizardPluginsBack">取消修改，返回插件页</button>
       <div class="wizard-note" id="wizardPluginExitNote">此入口仅离开向导，不会保存选择或取消正在安装的批次。</div>

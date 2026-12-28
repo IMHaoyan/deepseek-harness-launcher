@@ -183,6 +183,8 @@ const baseSub = (plan && plan.sub) ? plan.sub : t.sub
 const baseSub2 = t.sub2 || '' // 可选的第二行（见 TEXTS.restartManual）
 let progressData = null
 let tickTimer = null
+let revealTimer = null
+let lastProgressSig = ''
 
 // 文案渲染：单行状态照旧写进 #sub；有第二行的状态把它挂在 #sub2。
 // 「（已等待 N 秒）」永远跟在最后一行后面 —— 不给两行各挂一个，也不让它跑回第一行。
@@ -231,6 +233,11 @@ function renderProgress(p) {
     return
   }
   progressData = p
+  const sig = String(p.step || '') + '|' + String(p.phaseAt || '') + '|' + String(p.phase || '')
+  if (sig !== lastProgressSig) {
+    lastProgressSig = sig
+    if (revealMs > 0) armRevealTimer()
+  }
   if (stepEl) {
     stepEl.textContent = '第 ' + p.step + '/' + p.total + ' 步 · ' + p.label
     stepEl.classList.remove('hidden')
@@ -242,9 +249,21 @@ function renderProgress(p) {
 // 动作按钮的出场时机：需要用户介入的状态（未启动 / 端口被占用 / 页面加载失败 / 凭据失效）立刻给按钮；
 // 纯"进行中"的状态（启动 / 重启 / 更新 / 插件变更 / 回退）先不给 —— 主进程就绪后会自动把说明页换成真实页面，
 // 提前摆一个「重新加载」只会让人以为必须手点。超过阈值还停在说明页（说明卡住了）才放出兜底按钮 + 提示。
-const BUSY_REVEAL_MS = { start: 15000, restart: 15000, restartManual: 15000, plugin: 15000, recovery: 15000, update: 90000, authWait: 15000 }
+const BUSY_REVEAL_MS = { start: 15000, restart: 15000, restartManual: 15000, plugin: 120000, recovery: 15000, update: 90000, authWait: 15000 }
 const revealMs = BUSY_REVEAL_MS[reason] || 0
 const hintEl = document.getElementById('hint')
+
+function armRevealTimer() {
+  if (revealMs <= 0) return
+  if (revealTimer) clearTimeout(revealTimer)
+  revealTimer = setTimeout(() => {
+    btnEl.classList.remove('hidden')
+    if (hintEl) {
+      hintEl.textContent = `已等待 ${Math.round(revealMs / 1000)} 秒仍未就绪：可以手动重试一次（不会打断后台启动）。`
+      hintEl.classList.remove('hidden')
+    }
+  }, revealMs)
+}
 
 // 恢复界面：把"为什么没有动作"（blocked）或原始报错摆出来。
 // 按需降噪 —— 有 blocked 时只讲 blocked（它才是可行动的）；原文单独一行只在 plan **主动给了**
@@ -270,13 +289,7 @@ if (plan) {
 
 if (revealMs > 0) {
   btnEl.classList.add('hidden')
-  setTimeout(() => {
-    btnEl.classList.remove('hidden')
-    if (hintEl) {
-      hintEl.textContent = `已等待 ${Math.round(revealMs / 1000)} 秒仍未就绪：可以手动重试一次（不会打断后台启动）。`
-      hintEl.classList.remove('hidden')
-    }
-  }, revealMs)
+  armRevealTimer()
 }
 document.getElementById('btnReload').addEventListener('click', async () => {
   // 有主进程判定时，按钮发的就是它承诺的那个动作本身（文案来自同一个 plan.primary.label）。

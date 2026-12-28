@@ -326,7 +326,11 @@ body.console-surface {
 .diag-state { display: flex; align-items: center; gap: 8px; margin-right: auto; font-size: 14px; font-weight: 500; }
 .diag-state .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--text-tertiary); }
 .diag-state .dot.running { background: var(--success); box-shadow: 0 0 0 3px var(--success-tint); }
+.diag-state .dot.busy { background: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
 .diag-state .dot.stopped { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-tint); }
+.console-status .dot.busy,
+.status-value .dot.busy { background: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.status-value.busy { color: var(--brand-text); }
 .diag-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .diag-ops .btn { height: 28px; padding: 0 10px; font-size: 12px; }
 
@@ -513,7 +517,57 @@ body.console-surface {
 .wizard-plugin-explanation { padding: 12px 16px; border-radius: var(--radius-md); background: var(--inset); color: var(--text-secondary); font-size: 12px; line-height: 19px; text-align: left; }
 .wizard-plugin-choices { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
 .wizard-plugin-choices .wizard-main-btn { width: 100%; margin: 0; }
-#wizardPluginProgress { margin-top: 20px; }
+#wizardPluginProgress { margin-top: 20px; overflow: hidden; }
+.progress-bar.indeterminate {
+  width: 38% !important;
+  animation: dshlIndeterminate 1.4s ease-in-out infinite;
+}
+@keyframes dshlIndeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar.indeterminate { animation: none; width: 45% !important; }
+}
+.wizard-plugin-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.wizard-plugin-meta.hidden { display: none; }
+.wizard-plugin-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.wizard-plugin-log {
+  max-height: 180px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  text-align: left;
+  user-select: text;
+  -webkit-user-select: text;
+  background: var(--log-bg);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 17px;
+}
+.wizard-plugin-log.hidden { display: none; }
 .wizard-plugin-status { margin-top: 14px; color: var(--text-secondary); font-size: 12.5px; line-height: 20px; overflow-wrap: anywhere; }
 .wizard-plugin-status.error { color: var(--danger-text); }
 #wizardPlugins .wizard-skip { margin-top: 16px; }
@@ -577,7 +631,7 @@ body.console-surface {
   .console-nav-foot { flex-direction: row; align-items: center; gap: 8px; padding-top: 0; border-top: none; }
   .console-return { width: 40px; min-width: 40px; }
   #consoleContent { grid-column: 1; grid-row: 3; padding: 20px 16px 40px; }
-  .pending-bar { grid-column: 1; grid-row: 2; }
+  .console-top-bars { grid-column: 1; grid-row: 2; }
   #pageLog { min-height: 0; }
   .recovery-row { flex-wrap: wrap; }
   .recovery-row-meta { white-space: normal; }
@@ -915,6 +969,8 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
 /* 「需授权后更新到 vX」：不是报错，但也不是常规信息 —— 与状态胶囊 warn 同一支色，让它在那列里跳出来 */
 .plugin-latest.gate { color: #B45309; }
 [data-theme="dark"] .plugin-latest.gate { color: var(--warning-text); }
+/* 版本检查失败（npm 限流/离线）：不能冒充「已是最新」，以明确错误色提示并把原因放到 tooltip */
+.plugin-latest.error { color: var(--danger-text); }
 
 /* 卡片操作按钮：描边胶囊（默认中性 / 主操作品牌色 / 危险项红色），比全局 .btn 小一档 */
 .plugin-action-btn {
@@ -1131,15 +1187,21 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
   color: var(--text-secondary);
 }
 
-/* ---------- 插件变更提示条（跨内容区顶部） ---------- */
+/* ---------- 内容区顶部横幅栈（插件变更提示条 / 预装插件安装进度条） ---------- */
+
+.console-top-bars {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
 
 .pending-bar {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  grid-column: 2;
-  grid-row: 1;
   padding: 10px 24px;
   border-bottom: 1px solid rgba(180, 83, 9, 0.18);
   background: var(--warning-tint);
@@ -1149,6 +1211,16 @@ button.plugin-name:focus-visible { outline: 2px solid var(--brand); outline-offs
 }
 
 .pending-bar.hidden { display: none; }
+
+.pending-bar.plugin-setup-bar {
+  border-bottom-color: rgba(59, 130, 246, 0.22);
+  background: var(--brand-soft);
+}
+.pending-bar.plugin-setup-bar .pending-bar-dot {
+  background: var(--brand);
+}
+.pending-bar.plugin-setup-bar .btn { margin-left: 0; }
+.pending-bar.plugin-setup-bar .pending-bar-text + .btn { margin-left: auto; }
 
 .pending-bar-dot {
   width: 8px;

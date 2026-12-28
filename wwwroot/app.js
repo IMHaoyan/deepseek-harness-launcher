@@ -252,6 +252,9 @@ function updateConsoleChrome(state) {
   if (version) version.textContent = state && state.version ? `DSHL v${state.version}` : 'DSHL';
   if (!dot || !text) return;
   const phase = (state && state.phase) || (state && state.running ? 'ready' : 'stopped');
+  const pluginBusy = !!(state && ((state.pluginSetup && state.pluginSetup.running)
+    || (state.pluginSetupLive && state.pluginSetupLive.preparing)
+    || (state.pluginOp && state.pluginOp.busy)));
   dot.className = 'dot';
   if (phase === 'stopping') {
     text.textContent = '服务停止中…';
@@ -261,6 +264,9 @@ function updateConsoleChrome(state) {
   } else if (state && (state.running || state.settling)) {
     dot.classList.add('running');
     text.textContent = '服务运行中';
+  } else if (pluginBusy) {
+    dot.classList.add('busy');
+    text.textContent = '正在安装插件…';
   } else if (state && state.blocked) {
     dot.classList.add('stopped');
     text.textContent = '端口被占用';
@@ -286,6 +292,7 @@ function showPage(name) {
   $('pageLog').classList.toggle('hidden', name !== 'logs');
   $('pageEnv').classList.toggle('hidden', name !== 'env');
   $('pageWizard').classList.toggle('hidden', name !== 'wizard');
+  if (typeof renderPluginSetupBar === 'function' && window._lastState) renderPluginSetupBar(window._lastState);
   if (name === 'logs') {
     // 进入合并页（运行日志 + 服务与诊断）先拉一次最新状态（检查点列表主进程侧有 5s 缓存）
     void cmd('getState').then((s) => { if (s) render(s); });
@@ -371,7 +378,9 @@ function render(state) {
   window._running = !!state.running;
   window._firstRun = !!state.firstRun;
   window._pluginOpBusy = !!(state.pluginOp && state.pluginOp.busy);
-  renderPluginSetup(state.pluginSetup, state.pluginSetupPlugins);
+  window._pluginSetupLive = state.pluginSetupLive || null;
+  renderPluginSetup(state.pluginSetup, state.pluginSetupPlugins, state.pluginSetupLive);
+  renderPluginSetupBar(state);
 
   // 最低端版本行：启动器版本 / DSH 版本（DSH 优先取环境探测的已安装版本，回退更新器记录；点击打开对应的 GitHub Release）
   const lvEl = $('launcherVersion');
@@ -429,6 +438,9 @@ function render(state) {
   const settling = !!state.settling;
   const serving = running || (settling && phase === 'ready');
   const starting = phase === 'starting' || phase === 'restarting';
+  const pluginSetupBusy = !!((state.pluginSetup && state.pluginSetup.running)
+    || (state.pluginSetupLive && state.pluginSetupLive.preparing));
+  const pluginOpLocked = !!(window._pluginOpBusy || pluginSetupBusy);
   window._starting = starting;
   window._stopping = stopping;
   const rowDot = $('statusRowDot');
@@ -470,6 +482,12 @@ function render(state) {
     const sw = $('btnPortSwitch');
     sw.classList.toggle('hidden', !suggested);
     if (suggested) sw.textContent = `换到端口 ${suggested} 并启动`;
+  } else if (pluginOpLocked) {
+    rowWrap.className = 'value strong status-value busy';
+    rowDot.className = 'dot busy';
+    const opLabel = (state.pluginOp && state.pluginOp.label) || '正在安装预装插件';
+    $('statusRowText').textContent = pluginSetupBusy ? '正在安装预装插件（暂缓启动）' : '插件处理中（暂缓启动）';
+    $('statusRowText').title = opLabel + '；完成后会自动启动或恢复 DSH 服务';
   } else {
     rowWrap.className = 'value strong status-value stopped';
     rowDot.className = 'dot stopped';
@@ -560,16 +578,20 @@ function render(state) {
   // 启动/重启 合一按钮：运行中 = 重启 DSH（停 → 起 → 刷新独立窗口），未运行 = 启动 DSH。
   // 单纯的"停止"只留在恢复页：日常停一下没有出口（停了还得手动起、窗口停在未启动说明页），不如一键重启。
   const toggle = $('btnToggle');
-  const busy = starting || stopping || settling; // 启动/重启/停止/交接裁决中一律禁用，避免重复点击
+  const togglePluginLocked = !serving && pluginOpLocked;
+  const busy = starting || stopping || settling || togglePluginLocked; // 启动/重启/停止/交接裁决/插件安装中一律禁用，避免重复点击或撞锁
   toggle.textContent = stopping ? '停止中…'
     : starting ? (phase === 'restarting' ? '重启中…' : '启动中…')
       : settling ? '确认中…'
-        : (serving ? '重启 DSH' : '启动 DSH');
+        : togglePluginLocked ? '插件安装中…'
+          : (serving ? '重启 DSH' : '启动 DSH');
   toggle.disabled = busy;
   toggle.classList.toggle('primary', !serving && !busy);
-  toggle.title = serving
-    ? '停止并重新启动服务，然后刷新独立窗口（会中断正在运行的会话）'
-    : '启动服务；环境未就绪时会引导到环境页';
+  toggle.title = togglePluginLocked
+    ? '正在安装或变更插件，期间不能同时启动服务；完成后会自动启动'
+    : serving
+      ? '停止并重新启动服务，然后刷新独立窗口（会中断正在运行的会话）'
+      : '启动服务；环境未就绪时会引导到环境页';
 
   // 开关 chip
   renderToggleChip('btnNotify', state.notify !== false, '开启', '关闭');
@@ -899,7 +921,11 @@ function renderEnvJob(job) {
   if (running) {
     $('envStageText').textContent = job.stageText || '准备中…';
   } else if (job.status === 'done') {
-    $('envStageText').textContent = '✓ 安装完成，正在重新检测环境…';
+    const setupBusy = !!((window._pluginSetup && window._pluginSetup.running)
+      || (window._pluginSetupLive && window._pluginSetupLive.preparing));
+    $('envStageText').textContent = setupBusy
+      ? '✓ 主程序已就绪，正在安装预装插件…'
+      : '✓ 安装完成，正在重新检测环境…';
   } else if (job.status === 'failed') {
     $('envStageText').textContent = '✕ 安装失败：' + (job.error || '未知错误');
   } else if (job.status === 'cancelled') {
@@ -929,6 +955,7 @@ function renderEnvJob(job) {
 const WIZARD_STAGE_LABELS = {
   'node-dl': '准备基础组件（Node.js）',
   'node-ex': '校验并安装基础组件',
+  'pnpm': '安装插件管理工具（pnpm）',
   'dsh-npm': '安装 DeepSeek Harness 主程序',
   'dsh-verify': '检查安装结果',
   'plugin': '安装桌面通知（可选）',
@@ -937,10 +964,15 @@ const WIZARD_STAGE_LABELS = {
 const WIZARD_STAGE_ACTION = {
   'node-dl': '正在准备基础组件…',
   'node-ex': '正在校验并安装…',
+  'pnpm': '正在安装插件管理工具（pnpm）…',
   'dsh-npm': '正在安装 DeepSeek Harness 主程序…',
   'dsh-verify': '正在检查安装结果…',
   'plugin': '正在安装桌面通知组件…',
 };
+
+function pluginSetupPreparing() {
+  return !!(window._pluginSetupLive && window._pluginSetupLive.preparing);
+}
 
 function pluginSetupPending() {
   return !window._pluginSetup || window._pluginSetup.choice === 'pending';
@@ -952,12 +984,12 @@ function pluginSetupSelecting() {
 
 function pluginSetupEntryBusy() {
   return !!(window._pluginSetupOpening || window._pluginSetupSubmitting || window._pluginOpBusy
-    || (window._pluginSetup && window._pluginSetup.running));
+    || (window._pluginSetup && window._pluginSetup.running) || pluginSetupPreparing());
 }
 
 function pluginSetupBlocksFinish() {
   const setup = window._pluginSetup;
-  return window._pluginSetupSubmitting || pluginSetupSelecting() || setup.running || !!setup.error
+  return window._pluginSetupSubmitting || pluginSetupSelecting() || setup.running || pluginSetupPreparing() || !!setup.error
     || (setup.choice === 'install' && setup.completed !== true);
 }
 
@@ -1034,9 +1066,27 @@ function selectPluginSetupAll(all) {
   renderPluginSetup();
 }
 
-function renderPluginSetup(setup, plugins) {
+let pluginSetupTimer = null;
+function stopPluginSetupTimer() {
+  if (pluginSetupTimer) { clearInterval(pluginSetupTimer); pluginSetupTimer = null; }
+}
+function startPluginSetupTimer(startedAt) {
+  const base = Number(startedAt) > 0 ? Number(startedAt) : Date.now();
+  const update = () => {
+    const el = $('wizardPluginElapsed');
+    if (el) el.textContent = `已用时 ${mmss(Math.max(0, Math.floor((Date.now() - base) / 1000)))}`;
+  };
+  update();
+  if (window._pluginSetupTimerBase === base && pluginSetupTimer) return;
+  stopPluginSetupTimer();
+  window._pluginSetupTimerBase = base;
+  pluginSetupTimer = setInterval(update, 1000);
+}
+
+function renderPluginSetup(setup, plugins, live) {
   if (setup) window._pluginSetup = setup;
   if (Array.isArray(plugins)) window._pluginSetupPlugins = plugins;
+  if (live !== undefined) window._pluginSetupLive = live || null;
   const list = window._pluginSetupPlugins || [];
   // 草稿只初始化一次：pending 的状态广播与离开/重开向导都不能抹掉用户勾选。
   if (!window._pluginSetupDraft && list.length) {
@@ -1056,16 +1106,20 @@ function renderPluginSetup(setup, plugins) {
     </li>`).join('') : '<li class="wizard-plugin-item muted">正在读取预装插件清单…</li>';
   }
   const s = window._pluginSetup || {};
+  const liveInfo = window._pluginSetupLive || {};
+  const active = !!(s.running || liveInfo.preparing);
   const pending = pluginSetupPending();
   const selecting = pluginSetupSelecting();
   const editing = !!window._pluginSetupEditing;
   const submitting = !!window._pluginSetupSubmitting;
   $('btnPluginsSetup').disabled = pluginSetupEntryBusy();
-  $('wizardPluginKicker').textContent = editing ? '插件管理 · 可选插件' : '首次设置 · 可选插件';
-  $('wizardPluginTitle').textContent = editing ? '预装插件选择' : '为 DSH 添加常用功能';
+  $('wizardPluginKicker').textContent = editing ? '插件管理 · 可选插件' : (active && !selecting ? '首次设置 · 安装预装插件' : '首次设置 · 可选插件');
+  $('wizardPluginTitle').textContent = editing ? '预装插件选择' : (active && !selecting ? '正在安装预装插件…' : '为 DSH 添加常用功能');
   $('wizardPluginExplanation').textContent = editing
     ? '取消勾选不卸载已安装插件，只影响自动补装；点击安装只补缺失项。未勾选项以后不会自动补装，仍可手动安装。'
-    : '跳过不会影响 DSH 使用。未勾选的插件以后不会自动补装，可在「插件管理」手动安装。选中项联网安装，批次末尾统一重启一次生效。';
+    : (active && !selecting
+      ? '首次安装需要下载依赖，通常需要 30 秒到 2 分钟；安装完成后会自动启动 DSH。若不想等待，也可随时点击下方按钮跳过插件直接启动。'
+      : '跳过不会影响 DSH 使用。未勾选的插件以后不会自动补装，可在「插件管理」手动安装。选中项联网安装，批次末尾统一重启一次生效。');
   $('btnWizardPluginsBack').classList.toggle('hidden', !editing);
   $('btnWizardPluginsBack').disabled = submitting;
   $('btnWizardPluginsMain').classList.toggle('hidden', editing);
@@ -1090,11 +1144,36 @@ function renderPluginSetup(setup, plugins) {
   $('wizardPluginStatus').textContent = window._pluginSetupChoiceError || s.error
     ? (window._pluginSetupChoiceError ? '选择未保存：' + window._pluginSetupChoiceError : '插件安装没有全部完成：' + s.error)
     : selecting ? (submitting ? '正在保存选择，请稍候…' : editing ? '勾选后保存，或返回插件页放弃本次修改。' : '请先选择是否安装预装插件。')
-      : s.running ? `正在安装：${current ? current.name || current.id : s.current || '准备批次…'} · ${done}/${total}`
-        : s.choice === 'install' ? `等待安装流程确认 · ${done}/${total}` : '已跳过插件安装';
+      : liveInfo.cancelling ? '正在跳过剩余预装插件并直接启动 DSH…'
+        : s.running ? `正在安装：${current ? current.name || current.id : s.current || '准备批次…'} · ${done}/${total}`
+          : liveInfo.preparing ? '正在准备预装插件安装，请稍候…'
+            : s.choice === 'install' ? `正在准备预装插件批次 · ${done}/${total}` : '已跳过插件安装';
   $('wizardPluginStatus').classList.toggle('error', !!(window._pluginSetupChoiceError || s.error));
-  $('wizardPluginProgress').classList.toggle('hidden', selecting || (!s.running && !s.error));
+  $('wizardPluginProgress').classList.toggle('hidden', selecting || (!active && !s.error));
   $('wizardPluginBar').style.width = (total > 0 ? Math.min(100, done / total * 100) : 0) + '%';
+  $('wizardPluginBar').classList.toggle('indeterminate', active && (done === 0 || total === 0));
+  const showMeta = !selecting && active;
+  $('wizardPluginMeta').classList.toggle('hidden', !showMeta);
+  $('wizardPluginActions').classList.toggle('hidden', !showMeta);
+  if (showMeta) {
+    $('wizardPluginDetail').textContent = liveInfo.detail || (s.current ? String(s.current) : '准备下载依赖…');
+    startPluginSetupTimer(liveInfo.startedAt || Date.now());
+  } else {
+    stopPluginSetupTimer();
+    window._pluginSetupTimerBase = 0;
+  }
+  const cancelBtn = $('btnWizardPluginsCancel');
+  if (cancelBtn) {
+    cancelBtn.disabled = !!liveInfo.cancelling;
+    cancelBtn.textContent = liveInfo.cancelling ? '正在取消并启动 DSH…' : '跳过插件，直接启动 DSH';
+  }
+  const logEl = $('wizardPluginLog');
+  if (logEl) {
+    const lines = Array.isArray(liveInfo.log) ? liveInfo.log : [];
+    logEl.textContent = lines.length ? lines.join('\n') : '（等待插件安装输出…）';
+    if (!showMeta) logEl.classList.add('hidden');
+    else if (!logEl.classList.contains('hidden')) logEl.scrollTop = logEl.scrollHeight;
+  }
   // pending 首次出现必须提示；用户仍可主动去主页排障，后续广播不反复抢页面。
   if (pending && !window._pluginSetupPromptShown) {
     window._pluginSetupPromptShown = true;
@@ -1167,7 +1246,7 @@ function resumeWizardStartWaiting() {
 
 function routeWizard() {
   const setup = window._pluginSetup;
-  if (pluginSetupSelecting() || window._pluginSetupSubmitting || setup.running || setup.error) {
+  if (pluginSetupSelecting() || window._pluginSetupSubmitting || setup.running || pluginSetupPreparing() || setup.error) {
     stopWizardTimer();
     showWizardScreen('plugins');
     return;
@@ -1228,7 +1307,7 @@ async function choosePluginSetup(choice) {
 function showWizardScreen(name) {
   // 防住异步 envGetState / 环境 job done 等所有旧入口，不能盖掉尚未保存的选择。
   if (name !== 'plugins' && (pluginSetupSelecting() || window._pluginSetupSubmitting
-    || window._pluginSetup.running || window._pluginSetup.error)) name = 'plugins';
+    || window._pluginSetup.running || pluginSetupPreparing() || window._pluginSetup.error)) name = 'plugins';
   if (name === 'done' && pluginSetupBlocksFinish()) name = 'plugins';
   $('wizardPlugins').classList.toggle('hidden', name !== 'plugins');
   $('wizardWelcome').classList.toggle('hidden', name !== 'welcome');
@@ -1358,7 +1437,7 @@ function renderWizardJob(job) {
   if (!job) return;
   window._envJob = job;
   window._lastInstallItems = job.items || [];
-  if (pluginSetupSelecting() || window._pluginSetupSubmitting || window._pluginSetup.running || window._pluginSetup.error) {
+  if (pluginSetupSelecting() || window._pluginSetupSubmitting || window._pluginSetup.running || pluginSetupPreparing() || window._pluginSetup.error) {
     stopWizardTimer();
     showWizardScreen('plugins');
     return;
@@ -1394,6 +1473,10 @@ function renderWizardJob(job) {
         const mb = Math.max(0, Math.min(34, Math.round(sp * 34)));
         $('wizardStageHint').textContent = `正在下载：约 ${mb} / 34 MB`;
       }
+    } else if (cs.id === 'node-ex') {
+      $('wizardStageHint').textContent = '如系统弹出管理员授权提示（UAC），请点击「是」继续';
+    } else if (cs.id === 'pnpm') {
+      $('wizardStageHint').textContent = '正在准备插件管理工具（pnpm），通常需要 15~60 秒';
     } else if (cs.id === 'dsh-npm') {
       const estMin = Math.max(1, Math.round((job.estimateNpmMs || 60000) / 60000));
       $('wizardStageHint').textContent = `这一步要组装约 500 个小组件（本机通常约 ${estMin} 分钟）；进度条按预计时间平滑前进，请勿关闭`;
@@ -1437,6 +1520,24 @@ $('btnWizardPluginsAll').addEventListener('click', () => selectPluginSetupAll(tr
 $('btnWizardPluginsClear').addEventListener('click', () => selectPluginSetupAll(false));
 $('btnWizardPluginsInstall').addEventListener('click', () => void choosePluginSetup('install'));
 $('btnWizardPluginsSkip').addEventListener('click', () => void choosePluginSetup('skip'));
+$('btnWizardPluginLog').addEventListener('click', () => {
+  const el = $('wizardPluginLog');
+  el.classList.toggle('hidden');
+  if (!el.classList.contains('hidden')) el.scrollTop = el.scrollHeight;
+});
+async function cancelPluginSetupWithConfirm() {
+  const ok = await confirmDialog({
+    title: '跳过预装插件并直接启动 DSH？',
+    body: '会中止当前未完成的预装插件安装并立即启动 DSH 服务。未装上的插件以后随时可以在控制台「插件管理」页单独安装。',
+    confirmText: '跳过并直接启动',
+    danger: true,
+  });
+  if (!ok) return;
+  const r = await cmd('pluginsCancelSetup');
+  if (r && r.ok === false) showConsoleToast('✕ ' + (r.error || '未能取消插件安装'));
+  else showConsoleToast('已跳过剩余预装插件，正在启动 DSH…');
+}
+$('btnWizardPluginsCancel').addEventListener('click', () => void cancelPluginSetupWithConfirm());
 for (const id of ['btnWizardPluginsMain', 'btnWizardStartMain']) {
   $(id).addEventListener('click', () => {
     window._wizardActive = false;
@@ -1997,29 +2098,40 @@ function renderRecovery(state) {
 
   // 服务状态 + 操作按钮
   const phase = (state && state.phase) || (state && state.running ? 'ready' : 'stopped');
-  const busy = phase === 'starting' || phase === 'stopping' || phase === 'restarting' || !!(state && state.settling);
+  const pluginBusy = !!((state && state.pluginOp && state.pluginOp.busy)
+    || (state && state.pluginSetup && state.pluginSetup.running)
+    || (state && state.pluginSetupLive && state.pluginSetupLive.preparing));
+  const busy = phase === 'starting' || phase === 'stopping' || phase === 'restarting' || !!(state && state.settling) || pluginBusy;
   const sState = $('recoveryServiceState');
   if (sState) {
     sState.textContent = state && state.running ? '运行中（PID ' + (state.pid || '-') + '）'
-      : phase === 'starting' ? '正在启动…' : phase === 'stopping' ? '正在停止…' : '已停止';
+      : phase === 'starting' ? '正在启动…'
+        : phase === 'stopping' ? '正在停止…'
+          : pluginBusy ? '正在安装插件（暂缓启动）' : '已停止';
   }
   const dot = $('diagServiceDot');
-  if (dot) dot.className = 'dot' + (state && state.running ? ' running' : ' stopped');
+  if (dot) dot.className = 'dot' + (state && state.running ? ' running' : (pluginBusy ? ' busy' : ' stopped'));
   const bStart = $('btnRecoveryStart');
   const bStop = $('btnRecoveryStop');
   const bRestart = $('btnRecoveryRestart');
   if (bStart) bStart.disabled = !!(state && state.running) || busy;
-  if (bStop) bStop.disabled = !(state && state.running) || busy;
+  if (bStop) bStop.disabled = !(state && state.running) || (phase === 'stopping' || !!(state && state.settling));
   if (bRestart) bRestart.disabled = busy;
 }
 $('btnRecoveryRefresh').addEventListener('click', () => {
   void cmd('getState').then((s) => { if (s) render(s) });
   if ((window._logSource || 'launcher') !== 'launcher') void loadLogSource(window._logSource);
 });
-$('btnRecoveryStart').addEventListener('click', () => { void cmd('start') });
+$('btnRecoveryStart').addEventListener('click', async () => {
+  const r = await cmd('start');
+  if (r && r.ok === false) showConsoleToast('✕ ' + (r.error || '服务启动失败，请查看日志'));
+});
 $('btnRecoveryStop').addEventListener('click', () => { void cmd('stop') });
 // 与主页按钮同一入口：停 → 起 → 刷新独立窗口（服务未运行时就退化为单纯启动）
-$('btnRecoveryRestart').addEventListener('click', () => { void cmd('restartDsh') });
+$('btnRecoveryRestart').addEventListener('click', async () => {
+  const r = await cmd('restartDsh');
+  if (r && r.ok === false) showConsoleToast('✕ ' + (r.error || '服务重启失败，请查看日志'));
+});
 $('btnRecoveryDiag').addEventListener('click', async () => {
   setRecoveryDiagStatus('正在生成诊断报告…', '');
   const r = await cmd('diagnosticNow');
@@ -2177,6 +2289,8 @@ $('btnToggle').addEventListener('click', async () => {
     showPage('env');
   } else if (reason === 'blocked') {
     showToggleHint((r && r.error) || '端口被其他程序占用：按上方警示卡一键换端口，或关闭占用程序', 'error');
+  } else if (reason === 'profile-busy') {
+    showToggleHint((r && r.error) || '正在安装插件，完成后会自动启动服务', '');
   } else if (reason === 'busy') {
     showToggleHint('服务正在停止或交接中：请稍候再试', 'error');
   } else {
@@ -2881,8 +2995,9 @@ function pluginCardEl(p) {
 
   const actions = document.createElement('div'); actions.className = 'plugin-actions';
   const list = Array.isArray(p.actions) ? p.actions : [];
-  // 版本提示：只有拿到 npm 侧最新版时才显示，避免「已是最新」是伪结论
-  const latestKnown = !!(p.latestVersion && p.version && p.latestVersion === p.version);
+  // 版本提示：只有拿到 npm 侧最新版且本轮检查没失败时才显示「已是最新」，避免把查询失败伪装成最新
+  const checkErr = String(p.versionCheckError || '').trim();
+  const latestKnown = !checkErr && !!(p.latestVersion && p.version && p.latestVersion === p.version);
   // 版本门禁预判（主进程给）：目标版本会被 DSH 拒绝时，这里不能写「可更新到 vX」——
   // 那是在承诺一个点下去必然失败的动作；改成"需授权"，按钮也由主进程换成「授权并更新」。
   const gated = !!(p.gate && p.gate.state === 'gated');
@@ -2911,6 +3026,12 @@ function pluginCardEl(p) {
     latest.className = 'plugin-latest gate';
     latest.textContent = '需授权后安装 v' + p.latestVersion;
     latest.title = pluginGateHint(p);
+    actions.appendChild(latest);
+  } else if (checkErr && p.installed) {
+    const latest = document.createElement('span');
+    latest.className = 'plugin-latest error';
+    latest.textContent = '版本检查失败';
+    latest.title = '版本查询失败（可点右上角「刷新」重试）：' + checkErr;
     actions.appendChild(latest);
   } else if (latestKnown) {
     const latest = document.createElement('span'); latest.className = 'plugin-latest'; latest.textContent = '已是最新';
@@ -3052,6 +3173,60 @@ function renderPendingRestart(info) {
     text.title = text.textContent; // 插件多时可能被省略号截断，悬停看全
   }
 }
+
+/**
+ * 全局预装/批量插件安装提示条：用户在通用/环境/插件/日志任意页面都能看到正在装什么、
+ * 为什么此刻 DSH 暂缓启动，并可一键回到向导进度屏或直接跳过插件启动 DSH。
+ */
+function renderPluginSetupBar(state) {
+  const bar = $('pluginSetupBar');
+  if (!bar) return;
+  const setup = (state && state.pluginSetup) || window._pluginSetup || {};
+  const live = (state && state.pluginSetupLive) || window._pluginSetupLive || {};
+  const batch = (state && state.pluginInstallAll) || window._pluginInstallAll || {};
+  const setupActive = !!(setup.running || live.preparing);
+  const batchActive = !!batch.running;
+  const onWizard = window._consolePage === 'wizard';
+  const show = (setupActive && !onWizard) || (batchActive && window._consolePage !== 'plugins');
+  bar.classList.toggle('hidden', !show);
+  if (!show) return;
+  const textEl = $('pluginSetupBarText');
+  const viewBtn = $('btnPluginSetupView');
+  const cancelBtn = $('btnPluginSetupCancel');
+  if (setupActive) {
+    const done = Math.max(0, Number(setup.done) || 0);
+    const total = Math.max(0, Number(setup.total) || 0);
+    const step = live.cancelling
+      ? '正在跳过剩余预装插件并启动 DSH…'
+      : setup.current
+        ? `正在安装预装插件：${setup.current}${total > 0 ? `（${done}/${total}）` : ''} — 完成后自动启动 DSH`
+        : '正在准备安装预装插件，完成后会自动启动 DSH…';
+    if (textEl) { textEl.textContent = step; textEl.title = live.detail ? step + '\n' + live.detail : step; }
+    if (viewBtn) { viewBtn.classList.remove('hidden'); viewBtn.textContent = '查看进度'; }
+    if (cancelBtn) {
+      cancelBtn.classList.remove('hidden');
+      cancelBtn.disabled = !!live.cancelling;
+      cancelBtn.textContent = live.cancelling ? '取消中…' : '跳过并直接启动';
+    }
+  } else {
+    const kindLabel = batch.kind === 'update' ? '更新' : '安装';
+    const step = `正在批量${kindLabel}插件${batch.target ? `（${batch.done || 0}/${batch.target}）` : ''}${batch.current ? ' · ' + batch.current : ''}…`;
+    if (textEl) { textEl.textContent = step; textEl.title = step; }
+    if (viewBtn) { viewBtn.classList.remove('hidden'); viewBtn.textContent = '查看插件管理'; }
+    if (cancelBtn) cancelBtn.classList.add('hidden');
+  }
+}
+
+$('btnPluginSetupView').addEventListener('click', () => {
+  const setupActive = !!((window._pluginSetup && window._pluginSetup.running) || pluginSetupPreparing());
+  if (setupActive) {
+    window._wizardActive = true;
+    showPage('wizard');
+  } else {
+    showPage('plugins');
+  }
+});
+$('btnPluginSetupCancel').addEventListener('click', () => void cancelPluginSetupWithConfirm());
 
 // 生效按钮：停服务 → 起服务 → 刷新窗口。
 $('btnApplyRestart').addEventListener('click', async () => {
@@ -3425,9 +3600,11 @@ $('btnPluginsRefresh').addEventListener('click', async () => {
       return;
     }
     const outdated = (fresh || []).filter((p) => p && p.outdated).length;
-    const errors = Array.isArray(window._pluginVersionQueryErrors) ? window._pluginVersionQueryErrors : [];
-    showConsoleToast(errors.length
-      ? '已刷新；' + errors.length + ' 个插件的版本查询失败（可能被 npm 限流），暂时无法判断更新'
+    const cardErrCount = (fresh || []).filter((p) => p && p.versionCheckError).length;
+    const stateErrors = Array.isArray(window._pluginVersionQueryErrors) ? window._pluginVersionQueryErrors : [];
+    const errCount = cardErrCount || stateErrors.length;
+    showConsoleToast(errCount
+      ? '已刷新；' + errCount + ' 个插件的版本查询失败（可能被 npm 限流），暂时无法判断更新'
       : outdated ? '已刷新：' + outdated + ' 个插件可更新' : '已刷新：所有插件都是最新版');
   } finally {
     btn.disabled = false;

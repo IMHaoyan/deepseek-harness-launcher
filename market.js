@@ -15,6 +15,7 @@
 'use strict'
 
 const fs = require('fs')
+const os = require('os')
 const path = require('path')
 const { spawn } = require('child_process')
 const { ensureProfileBundle } = require('./profile-bundle')
@@ -22,6 +23,7 @@ const { ensureProfileBundle } = require('./profile-bundle')
 const PLUGIN_NAME = 'dshmarket'
 const PROFILE_NAME = 'web'
 const NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org'
+const NPMMIRROR_REGISTRY_ORIGIN = 'https://registry.npmmirror.com'
 const NPM_PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 /** 精确版本（只接受完整 semver，含预发布/构建后缀）——版本号会被原样拼进 `pkg@版本`。 */
 const EXACT_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
@@ -36,6 +38,7 @@ const MAX_CLI_OUTPUT_BYTES = 64 * 1024
 let HOME = ''
 let envDetect = null
 let logFn = () => {}
+let getConfigFn = null
 
 // 按包名分别记账：一个插件在装/卸时不影响另一个插件的状态展示。
 // 每个进程内只保留瞬时状态；「是否已安装」永远以 profile 的 package.json 为准。
@@ -102,6 +105,7 @@ function initMarket(opts = {}) {
   HOME = opts.home || ''
   envDetect = opts.envDetect || null
   logFn = opts.log || (() => {})
+  getConfigFn = typeof opts.getConfig === 'function' ? opts.getConfig : null
 }
 
 function log(message) {
@@ -222,7 +226,16 @@ function getState(name = PLUGIN_NAME) {
   }
 }
 
-// ---------- npm 身份校验（官方源 + 精确稳定版本 + 合法 bundle 声明） ----------
+// ---------- npm 身份校验（官方源优先 + 限流/网络异常时回退 npmmirror，校验包名 + 精确版本 + 合法 bundle 声明） ----------
+
+/** Electron 主进程优先用 net.fetch（自动走 Windows 系统代理/PAC），脱离 Electron（单测/脚本）回退全局 fetch。 */
+function resolveFetch() {
+  try {
+    const netMod = require('electron').net
+    if (netMod && typeof netMod.fetch === 'function') return netMod.fetch.bind(netMod)
+  } catch { /* 非 Electron 环境回退 Node fetch */ }
+  return globalThis.fetch
+}
 
 function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -235,9 +248,15 @@ function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeout
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const finish = (fn, value) => { clearTimeout(timer); fn(value) }
-    fetch(parsed.href, { signal: controller.signal, redirect: 'error', cache: 'no-store' })
+    const doFetch = resolveFetch()
+    doFetch(parsed.href, { signal: controller.signal, redirect: 'error', cache: 'no-store' })
       .then((res) => {
-        if (res.status !== 200) throw new Error('HTTP ' + res.status)
+        if (res.status !== 200) {
+          const err = new Error('HTTP ' + res.status)
+          err.status = res.status
+          err.transient = res.status === 429 || res.status >= 500
+          throw err
+        }
         const finalOrigin = (() => { try { return new URL(res.url).origin } catch { return '' } })()
         if (allowedOrigin && finalOrigin !== allowedOrigin) throw new Error('redirect escaped allowed origin')
         return res.arrayBuffer().then((buf) => {
@@ -247,7 +266,10 @@ function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeout
         })
       })
       .then((value) => finish(resolve, value))
-      .catch((e) => finish(reject, e))
+      .catch((e) => {
+        if (e && e.status === undefined && e.transient === undefined) e.transient = true
+        finish(reject, e)
+      })
   })
 }
 
@@ -271,13 +293,15 @@ function verifyNpmManifestShape(manifest, expectedName) {
   if (typeof version !== 'string' || !EXACT_VERSION_PATTERN.test(version)) {
     throw new Error('npm 未提供精确的版本号')
   }
-  // 顺手把这份 manifest 的 peer 声明带出去：DSH 的安装门禁就是按它判的，卡片上的
-  // 「会不会被门禁拒绝」预判要用同一份数据 —— 另起一次 npm 查询会引入"查的和装的不一致"的窗口。
-  // 只做形状收敛（对象 + 字符串值），是不是 DSH 命名空间由判定方（dsh-plugin-compat）说了算。
+  // 顺手把这份 manifest 的 peer 与 engines.dsh 声明带出去：DSH 的安装门禁按它们判（engines.dsh 优先，
+  // 否则看 peerDependencies），卡片上的「会不会被门禁拒绝」预判要用同一份数据。
   const rawPeers = manifest.peerDependencies
   const peerDependencies = (rawPeers && typeof rawPeers === 'object' && !Array.isArray(rawPeers))
     ? Object.fromEntries(Object.entries(rawPeers).filter(([, range]) => typeof range === 'string'))
     : {}
+  const rawEngines = manifest.engines
+  const hasDshEngine = !!(rawEngines && typeof rawEngines === 'object' && !Array.isArray(rawEngines)
+    && Object.prototype.hasOwnProperty.call(rawEngines, 'dsh') && typeof rawEngines.dsh === 'string')
   const dsh = manifest.dsh && typeof manifest.dsh === 'object' ? manifest.dsh : {}
   const bundle = dsh.bundle && typeof dsh.bundle === 'object' ? dsh.bundle : {}
   const patch = bundle.patch
@@ -289,22 +313,39 @@ function verifyNpmManifestShape(manifest, expectedName) {
     || p.split('/').some((s) => s.length === 0 || s === '.' || s === '..' || s.includes(':'))) {
     throw new Error('npm 包未声明合法的 DSH bundle')
   }
-  return { name: expectedName, version, peerDependencies }
+  const out = { name: expectedName, version, peerDependencies }
+  if (hasDshEngine) out.engines = { dsh: rawEngines.dsh }
+  return out
 }
 
-async function verifyNpmPackage(name, version) {
+async function verifyNpmPackage(name, version, opts = {}) {
   if (!NPM_PACKAGE_PATTERN.test(name)) throw new Error('npm 包名格式不合法')
   const hasVersion = version !== undefined && version !== null && version !== ''
   const exact = hasVersion ? String(version) : ''
   if (hasVersion && !EXACT_VERSION_PATTERN.test(exact)) throw new Error('npm 未提供精确的版本号')
+  const suffix = `/${encodeURIComponent(name)}/${exact ? encodeURIComponent(exact) : 'latest'}`
+  const allowMirror = opts.fallbackMirror !== false
   let raw
   try {
-    raw = await httpJsonFetch(`${NPM_REGISTRY_ORIGIN}/${encodeURIComponent(name)}/${exact ? encodeURIComponent(exact) : 'latest'}`, {
+    raw = await httpJsonFetch(`${NPM_REGISTRY_ORIGIN}${suffix}`, {
       allowedOrigin: NPM_REGISTRY_ORIGIN,
       maxBytes: 1 * 1024 * 1024,
     })
   } catch (e) {
-    throw new Error('无法从 npm 官方源验证包' + (exact ? '@' + exact : '') + '（' + ((e && e.message) || String(e)) + '）')
+    // 只有官方源遇到限流（429）/ 5xx / 网络异常超时时才回退 npmmirror；
+    // 404 或非瞬时错直接报错，不掩盖包不存在的事实。
+    if (!allowMirror || !e || !e.transient) {
+      throw new Error('无法从 npm 官方源验证包' + (exact ? '@' + exact : '') + '（' + ((e && e.message) || String(e)) + '）')
+    }
+    try {
+      raw = await httpJsonFetch(`${NPMMIRROR_REGISTRY_ORIGIN}${suffix}`, {
+        allowedOrigin: NPMMIRROR_REGISTRY_ORIGIN,
+        maxBytes: 1 * 1024 * 1024,
+      })
+    } catch (e2) {
+      throw new Error('无法从 npm 官方源验证包' + (exact ? '@' + exact : '') + '（' + ((e && e.message) || String(e))
+        + '；镜像回退亦失败：' + ((e2 && e2.message) || String(e2)) + '）')
+    }
   }
   const out = verifyNpmManifestShape(raw, name)
   if (exact && out.version !== exact) throw new Error('npm 返回的版本 ' + out.version + ' 与请求 ' + exact + ' 不一致')
@@ -507,8 +548,93 @@ function classifyEnvFailure(output) {
   return empty
 }
 
+const PUBLIC_REGISTRIES = new Set([
+  NPM_REGISTRY_ORIGIN + '/',
+  NPMMIRROR_REGISTRY_ORIGIN + '/',
+])
+
+function normalizeRegistryUrl(url) {
+  const s = String(url || '').trim()
+  if (!s) return ''
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    if (!parsed.pathname.endsWith('/')) parsed.pathname += '/'
+    return parsed.href
+  } catch { return '' }
+}
+
+/** 读 .npmrc 里的默认 registry=（不匹配 @scope:registry），读不到返回空串。 */
+function readNpmrcRegistry(filePath) {
+  try {
+    const text = fs.readFileSync(filePath, 'utf8')
+    let found = ''
+    for (const raw of text.split(/\r?\n/u)) {
+      const line = raw.trim()
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue
+      const m = /^registry\s*=\s*(.+)$/iu.exec(line)
+      if (m) found = m[1].trim().replace(/^['"]|['"]$/gu, '')
+    }
+    return found
+  } catch { return '' }
+}
+
+/**
+ * 决定 `dsh plugin add` 要尝试的 registry 顺序（与 dsh-plugin-manager/registry.ts 同原则）：
+ *   - 用户在 DSHL 配置了 npmRegistry → 只用它；
+ *   - 环境变量 / profile `.npmrc` / `~/.npmrc` 配了非公共私有源 → 返回 [null]（沿用 pnpm 自身配置，绝不把私有源回退到公共镜像）；
+ *   - 默认公共源场景 → npmmirror 优先，失败自动回退 pnpm 默认官方源（null）。
+ */
+function resolveInstallRegistries(opts = {}) {
+  const cfg = opts.config || (getConfigFn ? getConfigFn() : null)
+  const configured = normalizeRegistryUrl(cfg && cfg.npmRegistry)
+  if (configured) return [configured]
+  const envReg = normalizeRegistryUrl((opts.env || process.env).npm_config_registry)
+  const profileReg = opts.profileNpmrc !== undefined
+    ? normalizeRegistryUrl(opts.profileNpmrc)
+    : (HOME ? normalizeRegistryUrl(readNpmrcRegistry(path.join(profileDir(), '.npmrc'))) : '')
+  const userReg = opts.userNpmrc !== undefined
+    ? normalizeRegistryUrl(opts.userNpmrc)
+    : normalizeRegistryUrl(readNpmrcRegistry(path.join(os.homedir(), '.npmrc')))
+  const own = envReg || profileReg || userReg
+  if (own && !PUBLIC_REGISTRIES.has(own)) return [null]
+  if (own === NPMMIRROR_REGISTRY_ORIGIN + '/') return [null, NPM_REGISTRY_ORIGIN + '/']
+  return [NPMMIRROR_REGISTRY_ORIGIN + '/', null]
+}
+
+/** 给 add 命令注入 `--registry=<url>`（null = 沿用 pnpm 自身配置）。dsh plugin 会同时透传给预检 pnpm view 与 pnpm add。 */
+function withRegistryArg(args, registry) {
+  const list = Array.isArray(args) ? args.slice() : []
+  if (!registry || list[0] !== 'add') return list
+  if (list.some((a) => typeof a === 'string' && a.startsWith('--registry'))) return list
+  return [...list, '--registry=' + registry]
+}
+
+/**
+ * 这次失败是不是「换一个 npm 源可能就好」的源级故障（网络/超时/限流/镜像滞后找不到版本）。
+ * 版本门禁、构建脚本待批、文件被占用、用户取消都与源无关 —— 绝不换源重跑一遍。
+ */
+function shouldFallbackRegistry(error) {
+  if (!error || error.cancelled) return false
+  const text = String(error.output || error.message || '')
+  if (parseVersionGate(text)) return false
+  if (/ERR_PNPM_IGNORED_BUILDS|Ignored build scripts:/u.test(text)) return false
+  if (/ERR_PNPM_EPERM|EPERM: operation not permitted|EBUSY|resource busy/iu.test(text)) return false
+  if (releaseAgeViolation(text)) return false
+  if (error.timedOut) return true
+  return /ERR_PNPM_NO_MATCHING_VERSION|ERR_PNPM_FETCH_|ERR_PNPM_META_FETCH_FAIL|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_|HTTP 404|HTTP 429|HTTP 5\d\d|socket hang up|network/iu.test(text)
+}
+
 /** 跑一次 `dsh plugin`（不注入任何放行参数），失败时把完整输出挂在 error 上供上层分类。 */
 async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
+  const extra = (arguments[2] && typeof arguments[2] === 'object') ? arguments[2] : null
+  const signal = extra && extra.signal
+  const onOutput = extra && typeof extra.onOutput === 'function' ? extra.onOutput : null
+  if (signal && signal.aborted) {
+    const err = new Error('安装已取消')
+    err.cancelled = true
+    throw err
+  }
   if (!envDetect) throw new Error('market: envDetect 未初始化')
   const env = await envDetect.detectEnv(false)
   if (!env || !env.plan) throw new Error('运行环境未就绪，无法安装插件')
@@ -518,6 +644,9 @@ async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
   }
   const { nodeCmd, dshBin } = env.plan
   if (!fs.existsSync(dshBin)) throw new Error('DSH 入口不存在：' + dshBin)
+  // 首次安装时先装插件、再启动 DSH：`profiles/web` 此时可能还不存在，先建目录避免 spawn cwd ENOENT，
+  // profile 清单由 `dsh plugin` 的 initProfile 自己初始化。
+  try { fs.mkdirSync(profileDir(), { recursive: true }) } catch { /* 让 spawn 报真实路径错误 */ }
   const nodeDir = nodeCmd.includes(path.sep) || nodeCmd.includes('/') ? path.dirname(nodeCmd) : ''
   const pnpmDir = env.pnpm && env.pnpm.path ? path.dirname(env.pnpm.path) : ''
   return new Promise((resolve, reject) => {
@@ -539,17 +668,34 @@ async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
         bytes -= Buffer.byteLength(chunks[0])
         chunks.shift()
       }
+      if (onOutput) { try { onOutput(String(d)) } catch { /* noop */ } }
     }
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
     // 到点必须按**进程树**收尾：dsh 会把 pnpm 挂在 cmd.exe 下面，
     // 只 kill 直接子进程会留下 pnpm 孤儿，继续占着 profile 与 store。
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; killSpawnTree(child) }, timeoutMs)
-    child.on('error', (e) => { clearTimeout(timer); reject(e) })
-    child.on('exit', (code) => {
+    let cancelled = false
+    const onAbort = () => { cancelled = true; killSpawnTree(child) }
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const cleanup = () => {
       clearTimeout(timer)
+      if (signal) { try { signal.removeEventListener('abort', onAbort) } catch { /* noop */ } }
+    }
+    const timer = setTimeout(() => { timedOut = true; killSpawnTree(child) }, timeoutMs)
+    child.on('error', (e) => { cleanup(); reject(e) })
+    child.on('exit', (code) => {
+      cleanup()
       const output = chunks.join('').trimEnd()
+      if (cancelled) {
+        const err = new Error('安装已取消')
+        err.cancelled = true
+        err.output = output
+        return reject(err)
+      }
       if (code === 0) resolve({ code, output })
       else {
         log('dsh plugin 失败输出（最多保留 64 KiB）：\n' + output)
@@ -575,23 +721,51 @@ async function runCliOnce(args, timeoutMs = CLI_TIMEOUT_MS) {
 async function runCli(args, opts = {}) {
   const list = Array.isArray(args) ? args : []
   const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? opts.timeoutMs : CLI_TIMEOUT_MS
+  const extra = opts && (opts.signal || opts.onOutput) ? { signal: opts.signal, onOutput: opts.onOutput } : null
+  const invoke = (cmdArgs) => (extra ? runCliOnce(cmdArgs, timeoutMs, extra) : runCliOnce(cmdArgs, timeoutMs))
   try {
-    return await runCliOnce(list, timeoutMs)
+    return await invoke(list)
   } catch (e) {
+    if (e && e.cancelled) throw e
     if (!releaseAgeViolation(e && e.output)) throw e
     const entries = parseReleaseAgeEntries(e && e.output)
     log('pnpm 的 24h 新版本观察期拒绝了整份 lockfile（' + entries.length + ' 个条目）：'
       + (list[0] || '') + ' —— 一次性放行后重试')
     try {
-      const r = await runCliOnce(withReleaseAgeOverride(list), timeoutMs)
+      const r = await invoke(withReleaseAgeOverride(list))
       return Object.assign({}, r, { releaseAge: { entries, retried: true } })
     } catch (e2) {
+      if (e2 && e2.cancelled) throw e2
       const err = new Error(((e2 && e2.message) || String(e2)) + '（已用一次性放行重试过一次）')
       err.exitCode = e2 && e2.exitCode
       err.output = (e2 && e2.output) || ''
+      err.timedOut = !!(e2 && e2.timedOut)
       throw err
     }
   }
+}
+
+/**
+ * 带镜像优先 + 官方回退的 add 入口：国内网络下避免 pnpm 直连 registry.npmjs.org 龟速/超时，
+ * 遇到镜像同步滞后或网络错自动回退下一个源；非源级故障（门禁/构建审批/文件占用/取消）不换源。
+ */
+async function runCliWithRegistry(args, opts = {}) {
+  const list = Array.isArray(args) ? args : []
+  if (list[0] !== 'add') return runCli(list, opts)
+  const registries = Array.isArray(opts.registries) && opts.registries.length ? opts.registries : resolveInstallRegistries()
+  let lastErr = null
+  for (let i = 0; i < registries.length; i++) {
+    const reg = registries[i]
+    const nextExists = i < registries.length - 1
+    try {
+      return await runCli(withRegistryArg(list, reg), opts)
+    } catch (e) {
+      lastErr = e
+      if (!nextExists || !shouldFallbackRegistry(e)) throw e
+      log('dsh plugin add 在源 ' + (reg || '默认') + ' 失败（' + ((e && e.message) || String(e)).slice(0, 120) + '），回退下一个源重试')
+    }
+  }
+  throw lastErr
 }
 
 /**
@@ -790,7 +964,8 @@ async function installByName(name, opts = {}) {
     // -w：profile 目录本身是一个 pnpm workspace 根（pnpm-workspace.yaml），
     // 新版本 pnpm 拒绝在 workspace 根加依赖，除非显式 -w/--workspace-root。
     // 24h 观察期由 runCli 统一处理：先按策略默认跑，被整体拒绝时才一次性放行重试。
-    const cli = await runCli(['add', installSpec, '-w'])
+    const cliOpts = { signal: opts.signal, onOutput: opts.onOutput }
+    const cli = await runCliWithRegistry(['add', installSpec, '-w'], cliOpts)
     ensureProfileBundle(profileDir(), pkg)
     const after = pluginStateOf(readProfileManifest(), pkg)
     if (!after.installed || !after.bundle) {
@@ -801,6 +976,10 @@ async function installByName(name, opts = {}) {
     s.busy = ''
     return { ok: true, version: after.version, releaseAge: (cli && cli.releaseAge) || null }
   } catch (e) {
+    if (e && e.cancelled) {
+      s.busy = ''
+      return { ok: false, cancelled: true, error: '安装已取消' }
+    }
     let error = e
     let env = classifyEnvFailure((e && e.output) || (e && e.message) || String(e))
     // 受管插件可以带 buildAllowlist：第一次 add 被 pnpm 的构建脚本门禁拦住时，
@@ -815,7 +994,7 @@ async function installByName(name, opts = {}) {
         if (approval.ok) {
           const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
           try {
-            const retry = await runCli(['add', installSpec, '-w'], { timeoutMs: retryTimeoutMs })
+            const retry = await runCliWithRegistry(['add', installSpec, '-w'], { timeoutMs: retryTimeoutMs, signal: opts.signal, onOutput: opts.onOutput })
             ensureProfileBundle(profileDir(), pkg)
             const afterRetry = pluginStateOf(readProfileManifest(), pkg)
             if (!afterRetry.installed || !afterRetry.bundle) {
@@ -872,6 +1051,134 @@ async function installByName(name, opts = {}) {
   }
 }
 
+/**
+ * 单命令批量安装多个 npm 分发的 DSH 插件（首装预装批次快路径）：
+ *   - 一次性向 `dsh plugin --profile web add pkg1@v1 pkg2@v2 ... -w` 递交所有精确版本，
+ *     pnpm 只启动、解析、校验锁文件一次，并自动复用共享传递依赖、把 24h 观察期重试压成最多 1 次；
+ *   - 若批内遇到单包异常，调用方可优雅回退到逐个 installByName 隔离失败项。
+ * @param {Array<{name:string, targetVersion?:string, buildAllowlist?:string[]}>} items
+ * @param {{signal?:AbortSignal, onOutput?:(text:string)=>void, force?:boolean, retryTimeoutMs?:number}} [opts]
+ */
+async function installBatch(items, opts = {}) {
+  const list = Array.isArray(items) ? items.filter((x) => x && x.name) : []
+  if (!list.length) return { ok: true, versions: {}, installed: [] }
+  const busyOne = list.find((x) => stateOf(x.name).busy)
+  if (busyOne) return { ok: false, error: '插件 ' + busyOne.name + ' 已有操作正在进行' }
+  const manifestBefore = readProfileManifest()
+  const todo = opts.force ? list : list.filter((x) => {
+    const cur = pluginStateOf(manifestBefore, x.name)
+    return !(cur.installed && cur.bundle)
+  })
+  if (!todo.length) {
+    const versions = {}
+    for (const x of list) versions[x.name] = pluginStateOf(manifestBefore, x.name).version
+    return { ok: true, already: true, versions, installed: [] }
+  }
+  for (const x of todo) {
+    const s = stateOf(x.name)
+    s.busy = 'installing'
+    s.error = ''
+  }
+  const clearBusy = () => { for (const x of todo) stateOf(x.name).busy = '' }
+  const allowlist = [...new Set(todo.flatMap((x) => Array.isArray(x.buildAllowlist) ? x.buildAllowlist : []))]
+  let specs = []
+  try {
+    const verifiedList = []
+    for (const x of todo) {
+      if (opts.signal && opts.signal.aborted) {
+        const err = new Error('安装已取消')
+        err.cancelled = true
+        throw err
+      }
+      const hasVer = x.targetVersion !== undefined && x.targetVersion !== null && String(x.targetVersion).trim() !== ''
+      const v = hasVer ? await verifyNpmPackage(x.name, String(x.targetVersion).trim()) : await verifyNpmPackage(x.name)
+      verifiedList.push({ name: x.name, version: v.version, spec: x.name + '@' + v.version })
+    }
+    specs = verifiedList.map((x) => x.spec)
+    log('batch installing ' + specs.join(', ') + '（单次 pnpm 批量安装）…')
+    const cliOpts = { signal: opts.signal, onOutput: opts.onOutput }
+    const cli = await runCliWithRegistry(['add', ...specs, '-w'], cliOpts)
+    const versions = {}
+    const installedNames = []
+    for (const x of verifiedList) {
+      ensureProfileBundle(profileDir(), x.name)
+      const after = pluginStateOf(readProfileManifest(), x.name)
+      if (!after.installed || !after.bundle) {
+        throw new Error('批量安装后 profile 未正确记录 ' + x.name + '（dependencies/bundles 缺一）')
+      }
+      versions[x.name] = after.version
+      installedNames.push(x.name)
+      noteLastChange(x.name, '已安装 ' + x.name + '@' + after.version)
+    }
+    log('batch installed ' + installedNames.map((n) => n + '@' + versions[n]).join(', '))
+    clearBusy()
+    return { ok: true, versions, installed: installedNames, releaseAge: (cli && cli.releaseAge) || null }
+  } catch (e) {
+    if (e && e.cancelled) {
+      clearBusy()
+      return { ok: false, cancelled: true, error: '安装已取消' }
+    }
+    let error = e
+    let env = classifyEnvFailure((e && e.output) || (e && e.message) || String(e))
+    if (env.kind === 'build-approval' && specs.length && allowlist.length) {
+      const builds = Array.isArray(env.builds) ? env.builds : []
+      if (builds.length > 0 && builds.every((spec) => isBuildAllowed(spec, allowlist))) {
+        let approval
+        try { approval = await approveBuilds(builds) }
+        catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
+        if (approval.ok) {
+          const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
+          try {
+            const retry = await runCliWithRegistry(['add', ...specs, '-w'], { timeoutMs: retryTimeoutMs, signal: opts.signal, onOutput: opts.onOutput })
+            const versions = {}
+            const installedNames = []
+            for (const x of todo) {
+              ensureProfileBundle(profileDir(), x.name)
+              const after = pluginStateOf(readProfileManifest(), x.name)
+              if (!after.installed || !after.bundle) throw new Error('批量安装后 profile 未正确记录 ' + x.name)
+              versions[x.name] = after.version
+              installedNames.push(x.name)
+              noteLastChange(x.name, '已安装 ' + x.name + '@' + after.version)
+            }
+            log('batch installed ' + installedNames.join(', ') + '（已允许构建脚本：' + builds.join('、') + '）')
+            clearBusy()
+            return { ok: true, versions, installed: installedNames, releaseAge: (retry && retry.releaseAge) || null, approvedBuilds: builds }
+          } catch (retryError) {
+            if (retryError && retryError.cancelled) { clearBusy(); return { ok: false, cancelled: true, error: '安装已取消' } }
+            if (retryError && retryError.timedOut) {
+              try {
+                const versions = {}
+                const installedNames = []
+                let allGood = true
+                for (const x of todo) {
+                  const stuck = pluginStateOf(readProfileManifest(), x.name)
+                  if (!stuck.installed) { allGood = false; break }
+                  ensureProfileBundle(profileDir(), x.name)
+                  const afterStuck = pluginStateOf(readProfileManifest(), x.name)
+                  if (!afterStuck.installed || !afterStuck.bundle) { allGood = false; break }
+                  versions[x.name] = afterStuck.version
+                  installedNames.push(x.name)
+                  noteLastChange(x.name, '已安装 ' + x.name + '@' + afterStuck.version)
+                }
+                if (allGood) {
+                  clearBusy()
+                  return { ok: true, versions, installed: installedNames, releaseAge: null, approvedBuilds: builds, recoveredAfterTimeout: true }
+                }
+              } catch { /* 落回失败路径 */ }
+            }
+            error = retryError
+            env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
+          }
+        }
+      }
+    }
+    const msg = (error && error.message) || String(error)
+    clearBusy()
+    log('batch install failed：' + msg)
+    return { ok: false, error: msg, env: env.kind ? env : null, builds: (env.builds || []) }
+  }
+}
+
 /** 卸载任意 npm 分发的 DSH 插件：dsh plugin remove → 校验 profile 已移除。 */
 async function uninstallByName(name) {
   const pkg = String(name || '')
@@ -919,6 +1226,7 @@ module.exports = {
   uninstall,
   // 任意 npm 插件（控制台「插件」页的推荐插件用）
   installByName,
+  installBatch,
   uninstallByName,
   allowVersionExemption,
   // 动作回执的生命周期（生效即清 / 超时兜底，策略在 main.js）
@@ -942,8 +1250,12 @@ module.exports = {
   parseReleaseAgeEntries,
   releaseAgeRecoversAt,
   classifyEnvFailure,
+  resolveInstallRegistries,
+  withRegistryArg,
+  shouldFallbackRegistry,
   RELEASE_AGE_OVERRIDE,
   PLUGIN_NAME,
   PROFILE_NAME,
   NPM_REGISTRY_ORIGIN,
+  NPMMIRROR_REGISTRY_ORIGIN,
 }

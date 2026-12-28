@@ -4,7 +4,7 @@
 //                          DshServer.cs（服务生命周期） TcpPid.cs（端口→PID） Bridge.cs（命令桥）
 'use strict'
 
-const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, shell, ipcMain, nativeImage, clipboard, screen, dialog, session } = require('electron')
+const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, shell, ipcMain, nativeImage, clipboard, screen, dialog, session, net: electronNet } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const os = require('os')
@@ -291,9 +291,19 @@ async function afterEnvInstallDone(snap) {
     return
   }
   if (envReady()) {
-    log('environment ready after install, starting service')
-    await handleStart()
-    await maybeAutoInstallRecommendedPlugins() // 插件市场与全部预装插件同批，最后仅重启一次
+    // 首次安装且用户选择了预装插件、服务尚未启动：先直接安装预装插件再拉起 DSH，
+    // 省掉一次“刚启动 15~25 秒就立刻杀掉装插件”的无谓冷启动，也让进度页立刻进入插件安装态。
+    if (typeof hasPendingAutoInstallPlugins === 'function' && hasPendingAutoInstallPlugins() && !server.running()) {
+      log('environment ready after install, installing preset plugins before first start')
+      if (typeof markPluginSetupPreparing === 'function') markPluginSetupPreparing('正在准备安装预装插件…')
+      if (typeof webLoadTabs === 'function') webLoadTabs('plugin')
+      await maybeAutoInstallRecommendedPlugins()
+      if (!server.running()) await handleStart()
+    } else {
+      log('environment ready after install, starting service')
+      await handleStart()
+      await maybeAutoInstallRecommendedPlugins() // 插件市场与全部预装插件同批，最后仅重启一次
+    }
     void maybeRemoveRetiredPlugins() // 以及自动卸掉已从注册表摘除的退役插件（老用户升级后生效）
     if (server.running() && Config.pluginSetupChoice !== 'pending' && !pluginSetup.error) {
       await sleep(400)
@@ -449,8 +459,9 @@ function envReady() {
 let startWhenReady = false
 
 function maybeStartDeferred() {
-  // 闸门开着时环境再就绪也启动不了：不拦这一下就会每 2 秒空转一次（日志刷屏 + 反复抢焦点）
-  if (startWhenReady && envReady() && !server.running() && !nodeGateState().needed) {
+  // 闸门开着或正在改写 profile（装/卸插件）时环境再就绪也启动不了：不拦这一下就会每 2 秒空转一次（日志刷屏 + 与 pnpm 争抢 profile）
+  const busyProfile = typeof profileOpBusy === 'function' && profileOpBusy()
+  if (startWhenReady && envReady() && !server.running() && !nodeGateState().needed && !busyProfile) {
     startWhenReady = false
     log('environment became ready, starting deferred service')
     void handleStart().then((ok) => { if (ok) return maybeAutoInstallRecommendedPlugins() }) // 基础服务启动完成后，同批补装全部预装插件
@@ -3694,11 +3705,13 @@ function tryBeginProfileOp(label, opts = {}) {
 }
 
 function profileOpBusy() {
-  return profileOp !== null || (typeof pluginSetup !== 'undefined' && pluginSetup.running)
+  return profileOp !== null
+    || (typeof pluginSetup !== 'undefined' && pluginSetup.running)
+    || (typeof pluginSetupMeta !== 'undefined' && pluginSetupMeta.preparing)
 }
 
 function profileBusyError() {
-  return { ok: false, error: PROFILE_BUSY_ERROR, busy: true, busyWith: (profileOp && profileOp.label) || '' }
+  return { ok: false, reason: 'profile-busy', error: PROFILE_BUSY_ERROR, busy: true, busyWith: (profileOp && profileOp.label) || '' }
 }
 
 /**
@@ -4034,6 +4047,10 @@ async function installManagedMarket(opts = {}) {
   const beforeRows = pluginSwitch.rowIdsForPackage(market.PLUGIN_NAME)
   const beforeCarriers = pluginSwitch.carrierDisableIds(market.PLUGIN_NAME)
   const wasDisabled = pluginSwitch.isDisabled(market.PLUGIN_NAME)
+  if (opts.grantExemption) {
+    const granted = await grantVersionExemptionFor(market.PLUGIN_NAME)
+    if (!granted.ok) return granted
+  }
   const r = await market.install({ force: !!opts.force })
   if (r.ok) {
     const afterRows = pluginSwitch.rowIdsForPackage(market.PLUGIN_NAME)
@@ -4058,7 +4075,8 @@ async function installManagedMarket(opts = {}) {
   broadcastState()
   if (r.ok && !r.already) {
     const spec = { name: market.PLUGIN_NAME, profile: market.PROFILE_NAME, logTag: 'market', label: '插件市场' }
-    if (opts.defer) deferPluginChange('install', market.PLUGIN_NAME, '插件市场')
+    const verb = opts.action || (opts.force ? 'update' : 'install')
+    if (opts.defer) deferPluginChange(verb, market.PLUGIN_NAME, '插件市场')
     else await applyPluginChange('install', r.version || market.getState().version, spec)
   }
   return r
@@ -4066,7 +4084,7 @@ async function installManagedMarket(opts = {}) {
 
 /** 重新安装插件市场（卡片「重新安装」）：强制重新解析最新版并覆盖安装。 */
 async function reinstallManagedMarket(opts = {}) {
-  return installManagedMarket({ force: true, defer: !!opts.defer })
+  return installManagedMarket({ force: true, defer: !!opts.defer, action: 'reinstall' })
 }
 
 async function uninstallManagedMarket(opts = {}) {
@@ -4305,12 +4323,13 @@ function pluginTagsOf(opts) {
 }
 
 // npm 侧最新版本缓存：只影响卡片上「可更新」提示，不阻塞渲染；进插件页/点刷新时补一次。
-const npmVersionCache = new Map() // npm 包名 -> { version, peerDependencies, at }
+const npmVersionCache = new Map() // npm 包名 -> { version, peerDependencies, engines?, at }
 // 版本查询失败的去重账本：包名 -> 上一次记过的原因（同原因不重复刷日志；查成功即清除）
 const npmVersionErrors = new Map()
-const NPM_VERSION_TTL_MS = 10 * 60 * 1000
-// 失败也记「刚试过」的时间：每次可见/15 秒轮询都会补查，若不记就会被 429 时一次次重试，越限越僵。
-// 自动重试节拍与成功缓存同一个 TTL（10 分钟）；手点「刷新」会连同这份记账一起清掉。
+const NPM_VERSION_TTL_MS = 5 * 60 * 1000
+// 失败退避改用短窗口（60s）：既防 15 秒轮询把 429 越打越僵，又避免一次瞬时网络抖动把更新检测锁死 10 分钟。
+// 手点「刷新」会连同这份记账一起清掉。
+const NPM_VERSION_FAIL_TTL_MS = 60 * 1000
 const npmVersionAttemptAt = new Map()
 
 // 「一键安装所有预装插件」进度：主进程持状态、前台只读，窗口重开也能接上进度显示。
@@ -5308,15 +5327,18 @@ async function resolveNpmVersion(name) {
   const hit = npmVersionCache.get(name)
   const hitUsable = hit && (!trackDsh || hit.version === targetVersion)
   if (hitUsable && Date.now() - hit.at < NPM_VERSION_TTL_MS) return hit.version
-  // 上一轮查询已经失败过：同一个 TTL 内不再自动重试（手点刷新会清掉这个记账）。
+  // 上一轮查询已经失败过：短退避窗口（默认 60s）内不再自动重试（手点刷新会清掉这个记账）。
+  const failTtl = typeof NPM_VERSION_FAIL_TTL_MS === 'number' ? NPM_VERSION_FAIL_TTL_MS : NPM_VERSION_TTL_MS
   const triedAt = npmVersionAttemptAt.get(key) || 0
-  if (Date.now() - triedAt < NPM_VERSION_TTL_MS) return hitUsable ? hit.version : ''
+  if (Date.now() - triedAt < failTtl) return hitUsable ? hit.version : ''
   npmVersionAttemptAt.set(key, Date.now())
   try {
     const v = trackDsh ? await market.verifyNpmPackage(name, targetVersion) : await market.verifyNpmPackage(name)
-    // peerDependencies 与 version 一起缓存：卡片上的门禁预判必须判"即将装的那一版"，
+    // peerDependencies / engines 与 version 一起缓存：卡片上的门禁预判必须判"即将装的那一版"，
     // 另起一次 npm 查询会留出"查的和装的不一致"的窗口。
-    npmVersionCache.set(name, { version: v.version, peerDependencies: v.peerDependencies || {}, at: Date.now() })
+    const entry = { version: v.version, peerDependencies: v.peerDependencies || {}, at: Date.now() }
+    if (v.engines && typeof v.engines === 'object') entry.engines = v.engines
+    npmVersionCache.set(name, entry)
     npmVersionErrors.delete(key) // 恢复了：下次再失败要重新留证
     npmVersionAttemptAt.delete(key)
     return v.version
@@ -5332,7 +5354,7 @@ async function resolveNpmVersion(name) {
 }
 
 let pluginUpdateCheckPromise = null
-/** 控制台「插件」页刷新时调用：补齐 npm 插件的「可更新」判定。 */
+/** 控制台「插件」页刷新时调用：补齐插件市场（dshmarket）与所有 npm 插件的「可更新」判定。 */
 async function checkManagedPluginUpdates(options) {
   const force = !!(options && options.force)
   // 单飞：可见性事件、15 秒轮询、进页面可能挤在一起 —— 同一时刻只跑一轮 npm 查询。
@@ -5344,11 +5366,34 @@ async function checkManagedPluginUpdates(options) {
     }
   }
   const run = (async () => {
-    // 用户点「刷新」要的是现在的答案 —— 10 分钟 TTL 缓存此刻可能还没过期，失败记账也一起清掉重来。
-    // 先留一份旧缓存：整轮查询若失败（429/断网），把没拿到新值的包回退到旧值，别把已知版本/门禁信息抹成空白。
+    // 用户点「刷新」要的是现在的答案 —— TTL 缓存此刻可能还没过期，失败记账也一起清掉重来。
+    // 先留一份旧缓存：整轮查询若失败（429/断网），把没拿到新值的包回退到旧值，别把已知版本/门禁信息抹成空白；
+    // 同时 npmVersionErrors 精确记录本轮失败的包，前端据此标「版本检查失败」而不是误报「已是最新」。
     const prevVersions = force ? new Map(npmVersionCache) : null
-    if (force) { npmVersionCache.clear(); npmVersionAttemptAt.clear() }
-    await Promise.all(MANAGED_NPM_PLUGINS.map((d) => resolveNpmVersion(d.npm)))
+    if (force) {
+      npmVersionCache.clear()
+      npmVersionAttemptAt.clear()
+      if (typeof npmVersionErrors !== 'undefined' && npmVersionErrors && typeof npmVersionErrors.clear === 'function') {
+        npmVersionErrors.clear()
+      }
+    }
+    const packages = []
+    const seenPkg = new Set()
+    const addPkg = (pkg) => { if (pkg && !seenPkg.has(pkg)) { seenPkg.add(pkg); packages.push(pkg) } }
+    if (market && market.PLUGIN_NAME) addPkg(market.PLUGIN_NAME)
+    for (const d of MANAGED_NPM_PLUGINS) addPkg(d && d.npm)
+    // 有界并发（最多 4 路）：避免一次并发 15 个请求直接把 npm 源打到 429 限流。
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < packages.length) {
+        const pkg = packages[cursor++]
+        await resolveNpmVersion(pkg)
+      }
+    }
+    const workers = []
+    const limit = Math.min(4, packages.length)
+    for (let i = 0; i < limit; i++) workers.push(worker())
+    await Promise.all(workers)
     if (prevVersions) {
       for (const [name, hit] of prevVersions) {
         if (!npmVersionCache.has(name)) npmVersionCache.set(name, hit)
@@ -5411,7 +5456,12 @@ async function installAllManagedPlugins() {
       if (pluginGateVerdict(d.npm, latest).state === 'gated') { gatedNames.push(d.name); continue }
       targets.push({ key: d.id, label: d.name, run: () => runNpmPluginAction(d, 'install', { defer: true }) })
     }
-    if (!market.getState().installed) targets.push({ key: 'dshmarket', label: '插件市场', run: () => installManagedMarket({ defer: true }) })
+    if (!market.getState().installed) {
+      const mName = (market && market.PLUGIN_NAME) || 'dshmarket'
+      const mLatest = (npmVersionCache.get(mName) || {}).version || ''
+      if (pluginGateVerdict(mName, mLatest).state === 'gated') gatedNames.push('插件市场')
+      else targets.push({ key: 'dshmarket', label: '插件市场', run: () => installManagedMarket({ defer: true }) })
+    }
     if (gatedNames.length) log('[plugins] 一键安装跳过 ' + gatedNames.length + ' 个需先授权的插件：' + gatedNames.join('、'))
     pluginInstallAllTarget = targets.length
     if (targets.length) {
@@ -5494,6 +5544,10 @@ function outdatedManagedPluginTargets() {
     // gated = 目标版本会被 DSH 的版本门禁拒绝（卡片上写着「需授权后更新到 vX」的那批）。
     // 一键更新必须跳过它们，并且**不**代用户授权：授权是风险接受，只能在卡片上单独拍板一次。
     const gated = !!(card.gate && card.gate.state === 'gated')
+    if (card.id === 'dshmarket') {
+      targets.push({ key: 'dshmarket', label: '插件市场', gated, run: () => installManagedMarket({ force: true, defer: true, action: 'update' }) })
+      continue
+    }
     const def = MANAGED_NPM_PLUGINS.find((d) => d.id === card.id)
     if (def) targets.push({ key: def.id, label: def.name, gated, run: () => runNpmPluginAction(def, 'update', { defer: true }) })
   }
@@ -5523,9 +5577,9 @@ async function updateAllManagedPlugins() {
   let stopFailed = null
   let skippedNames = []
   try {
-    // 先把 npm 侧最新版补齐再挑目标：缓存过期或从没查过时，「可更新」判定会漏掉插件，
-    // 点一下按钮却什么都没发生是最难解释的那种失败。
-    await checkManagedPluginUpdates()
+    // 先强制把 npm 侧最新版补齐再挑目标：缓存未过期但上游刚发新版时也能立刻发现并更新，
+    // 不会出现刚点「一键更新」却因为命中旧缓存而报「所有插件都已是最新」。
+    await checkManagedPluginUpdates({ force: true })
     const all = outdatedManagedPluginTargets()
     // 被门禁挡住的**不在一键更新里授权**：授权是风险接受，只能在卡片上单独拍板一次。
     // 批量的职责是"别去撞一堵已经知道的墙"，并把这件事如实说出来（既不静默授权，也不假装成功）。
@@ -5621,6 +5675,80 @@ async function updateAllManagedPlugins() {
   broadcastState()
   if (failed.length) return { ok: false, error: failed.join('；'), updated, restarted, failed: failed.length, skipped: skippedNames.length }
   return { ok: restarted, updated, restarted, skipped: skippedNames.length, error: restarted ? '' : '重启失败' }
+}
+
+// 首次安装 / 自动预装批次的实时可视化元数据与取消控制（独立于 pluginSetup 的 6 字段契约，随 state.pluginSetupLive 下发）。
+const pluginSetupMeta = { preparing: false, startedAt: 0, detail: '', cancelling: false, log: [] }
+let pluginSetupAbort = null
+let pluginSetupBroadcastAt = 0
+
+function markPluginSetupPreparing(detail) {
+  pluginSetupMeta.preparing = true
+  if (!pluginSetupMeta.startedAt) pluginSetupMeta.startedAt = Date.now()
+  pluginSetupMeta.detail = String(detail || '正在准备安装预装插件…')
+  pluginSetupMeta.cancelling = false
+  broadcastState()
+}
+
+function beginPluginSetupLive() {
+  const ctrl = new AbortController()
+  pluginSetupAbort = ctrl
+  pluginSetupMeta.preparing = false
+  pluginSetupMeta.startedAt = Date.now()
+  pluginSetupMeta.detail = '正在检查插件版本与兼容性…'
+  pluginSetupMeta.cancelling = false
+  pluginSetupMeta.log = []
+  const onOutput = (line) => {
+    const clean = String(line || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/gu, '').trim()
+    if (!clean) return
+    pluginSetupMeta.log.push(clean.slice(0, 260))
+    if (pluginSetupMeta.log.length > 60) pluginSetupMeta.log.splice(0, pluginSetupMeta.log.length - 60)
+    pluginSetupMeta.detail = clean.slice(0, 120)
+    const now = Date.now()
+    if (now - pluginSetupBroadcastAt >= 450) {
+      pluginSetupBroadcastAt = now
+      broadcastState()
+    }
+  }
+  return { ctrl, signal: ctrl.signal, onOutput }
+}
+
+function setPluginSetupDetail(detail) {
+  pluginSetupMeta.detail = String(detail || '')
+  broadcastState()
+}
+
+function endPluginSetupLive(handle) {
+  if (handle && pluginSetupAbort === handle.ctrl) pluginSetupAbort = null
+  pluginSetupMeta.preparing = false
+  pluginSetupMeta.cancelling = false
+  pluginSetupMeta.detail = ''
+}
+
+function hasPendingAutoInstallPlugins() {
+  if (SELF_TEST || Config.pluginSetupChoice !== 'install') return false
+  if (!envReport || !envReport.pnpm || envReport.pnpm.status !== 'ok') return false
+  const ver = app.getVersion()
+  const marketPending = Config.pluginMarketAutoTryVersion !== ver && !Config.pluginMarketDeclined && pluginSetupSelected('dshmarket')
+    && !market.getState(market.PLUGIN_NAME).installed
+  if (marketPending) return true
+  if (Config.pluginAutoInstallTriedVersion === ver) return false
+  return pendingAutoInstallPlugins().length > 0
+}
+
+/** 取消正在进行的预装插件安装，跳过剩余插件并直接启动 DSH（不留卡死死路）。 */
+function cancelPluginSetup() {
+  if (!pluginSetup.running && !pluginSetupMeta.preparing) {
+    return { ok: false, error: '当前没有进行中的预装插件安装' }
+  }
+  pluginSetupMeta.cancelling = true
+  pluginSetupMeta.detail = '正在取消插件安装并启动 DSH…'
+  log('plugins: 用户请求跳过预装插件安装，直接启动 DSH')
+  if (pluginSetupAbort) {
+    try { pluginSetupAbort.abort() } catch { /* noop */ }
+  }
+  broadcastState()
+  return { ok: true }
 }
 
 // ---------- 推荐插件（npm 分发）：默认自动安装 ----------
@@ -5734,11 +5862,15 @@ function setPluginSetupChoice(choice, selectedIds) {
     pluginSetup.running = true // 响应前给出排队事实，避免 UI 在异步启动空档抢先完成
     void (async () => {
       try {
-        if (!server.running() && !await handleStart()) {
+        if (choice === 'install') {
+          // 服务尚未运行时先直接装预装插件再拉起 DSH，省掉“刚启动又立刻杀掉装插件”的无谓冷启动
+          await maybeAutoInstallRecommendedPlugins()
+          if (!server.running() && !await handleStart()) {
+            pluginSetup.error = pluginSetup.error || 'DSH 服务尚未就绪，请在控制台处理启动问题'
+          }
+        } else if (!server.running() && !await handleStart()) {
           pluginSetup.error = 'DSH 服务尚未就绪，请在控制台处理启动问题'
-          return
         }
-        await maybeAutoInstallRecommendedPlugins()
       } catch (error) { pluginSetup.error = error.message || String(error); log('plugins: 首装流程异常：' + pluginSetup.error) }
       finally { pluginSetup.running = false; broadcastState() }
     })()
@@ -5852,14 +5984,25 @@ async function runAutoInstallPlugins() {
     return // 拿不到锁不记账，下次触发再试
   }
   recommendedAutoInstalling = true
+  const setupLive = typeof beginPluginSetupLive === 'function' ? beginPluginSetupLive() : null
+  const isCancelled = () => !!(setupLive && setupLive.signal && setupLive.signal.aborted)
   Object.assign(pluginSetup, { running: true, completed: false, current: '检查插件兼容性', done: 0, total: targets.length, error: '' })
   broadcastState()
   let stopped = false
+  let cancelled = false
   const failed = []
   try {
     // 目标版本的 manifest 先补齐（就是 installByName 稍后要拉的那一份）：门禁预判要用它，
     // 顺带把 npm 侧版本喂给卡片 —— 代装跳过时卡片能直接写「需授权后安装 vX」。
     await Promise.all(targets.map((d) => resolveNpmVersion(d.npm)))
+    if (isCancelled()) {
+      cancelled = true
+      Config.pluginAutoInstallTriedVersion = ver
+      if (marketPending) Config.pluginMarketAutoTryVersion = ver
+      try { saveConfig() } catch { /* noop */ }
+      if (!server.running()) await handleStart()
+      return
+    }
     const gated = []
     const todo = []
     for (const d of targets) {
@@ -5920,48 +6063,112 @@ async function runAutoInstallPlugins() {
     pluginSetup.total = todo.length
     pluginSetup.done = 0
     const installed = []
-    for (let i = 0; i < todo.length; i++) {
-      const d = todo[i]
-      pluginSetup.current = d.name
-      noteLauncherPhase('正在安装 ' + d.name + '（' + (i + 1) + '/' + todo.length + '）')
+    let batchHandled = false
+    // 快路径：多包一次 dsh plugin add（单次 pnpm 解析 + 镜像优先），将首次安装耗时从 5 次串行降为 1 次。
+    // 批量遇到非环境级单包失败时自动回退逐个安装，保证其余健康插件照常装上。
+    if (todo.length > 1 && typeof market.installBatch === 'function' && !isCancelled()) {
+      pluginSetup.current = '正在批量安装 ' + todo.length + ' 个预装插件'
+      noteLauncherPhase('正在批量安装 ' + todo.length + ' 个预装插件（' + todo.map((d) => d.name).join('、') + '）')
+      if (typeof setPluginSetupDetail === 'function') setPluginSetupDetail('合并安装 ' + todo.length + ' 个插件，下载依赖中…')
       broadcastState()
-      let r
-      try { r = await market.installByName(d.npm, { buildAllowlist: d.buildAllowlist }) }
-      catch (error) { r = { ok: false, error: error.message || String(error) } }
-      if (r && r.ok) {
-        installed.push(d.name + (r.version ? '@' + r.version : ''))
-        clearPluginEnvFailure(d.id)
-        notePluginReleaseAgeRetry(r.releaseAge)
+      let batch
+      try {
+        batch = await market.installBatch(
+          todo.map((d) => ({ name: d.npm, buildAllowlist: d.buildAllowlist })),
+          { signal: setupLive && setupLive.signal, onOutput: setupLive && setupLive.onOutput },
+        )
+      } catch (error) {
+        batch = { ok: false, error: error.message || String(error) }
+      }
+      if (batch && batch.ok) {
+        batchHandled = true
+        for (const d of todo) {
+          const verStr = (batch.versions && batch.versions[d.npm]) || ''
+          installed.push(d.name + (verStr ? '@' + verStr : ''))
+          clearPluginEnvFailure(d.id)
+        }
+        notePluginReleaseAgeRetry(batch.releaseAge)
+        pluginSetup.done = todo.length
+        broadcastState()
+      } else if ((batch && batch.cancelled) || isCancelled()) {
+        batchHandled = true
+        cancelled = true
+        log('plugins: 用户跳过了预装插件安装，直接启动 DSH')
       } else {
-        const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
-        failed.push(d.name + '：' + pluginFailureReason(r))
-        notePluginEnvFailure(d.id, 'install', env)
-        // 构建脚本审批是全局门禁：第一个插件撞上后，后面的插件会重放同一棵依赖树、
-        // 报同一份错。停在第一个，但**必须把后面没轮到的插件也记进重试** —— 本版本的
-        // 自动代装已经记账（pluginAutoInstallTriedVersion），漏记就永远不会再补装。
+        const env = (batch && batch.env) || market.classifyEnvFailure(String((batch && batch.error) || ''))
         if (env && env.kind === 'build-approval') {
-          const rest = todo.slice(i + 1)
-          for (const x of rest) notePluginEnvFailure(x.id, 'install', env)
-          if (rest.length) failed.push(rest.map((x) => x.name).join('、') + ' 因同一原因未安装')
-          // 向导这一屏没有恢复按钮，只说"失败"等于把人卡在这里：给出真实可点的下一步。
+          batchHandled = true
+          failed.push('预装插件：' + pluginFailureReason(batch))
+          for (const d of todo) notePluginEnvFailure(d.id, 'install', env)
           failed.push('打开控制台「插件管理」页，点「允许构建并重试」即可继续这批安装')
-          pluginSetup.done += 1 + rest.length
+          pluginSetup.done = todo.length
           pluginSetup.current = ''
           broadcastState()
-          break
+        } else {
+          log('plugins: 批量安装未全部成功（' + ((batch && batch.error) || '未知原因') + '），回退逐个安装…')
+          if (typeof setPluginSetupDetail === 'function') setPluginSetupDetail('批量安装未完成，正在逐个安装剩余插件…')
         }
       }
-      pluginSetup.done++
-      broadcastState()
     }
-    noteLauncherPhase('插件已装好，正在重启服务让它们生效')
+    if (!batchHandled) {
+      for (let i = 0; i < todo.length; i++) {
+        if (isCancelled()) {
+          cancelled = true
+          log('plugins: 用户跳过了剩余预装插件安装，直接启动 DSH')
+          break
+        }
+        const d = todo[i]
+        pluginSetup.current = d.name
+        noteLauncherPhase('正在安装 ' + d.name + '（' + (i + 1) + '/' + todo.length + '）')
+        if (typeof setPluginSetupDetail === 'function') setPluginSetupDetail('正在安装 ' + d.name + '（' + (i + 1) + '/' + todo.length + '）…')
+        broadcastState()
+        let r
+        const installOpts = { buildAllowlist: d.buildAllowlist }
+        if (setupLive && setupLive.signal) installOpts.signal = setupLive.signal
+        if (setupLive && setupLive.onOutput) installOpts.onOutput = setupLive.onOutput
+        try { r = await market.installByName(d.npm, installOpts) }
+        catch (error) { r = { ok: false, error: error.message || String(error) } }
+        if ((r && r.cancelled) || isCancelled()) {
+          cancelled = true
+          log('plugins: 用户在安装 ' + d.name + ' 时跳过预装插件，直接启动 DSH')
+          break
+        }
+        if (r && r.ok) {
+          installed.push(d.name + (r.version ? '@' + r.version : ''))
+          clearPluginEnvFailure(d.id)
+          notePluginReleaseAgeRetry(r.releaseAge)
+        } else {
+          const env = (r && r.env) || market.classifyEnvFailure(String((r && r.error) || ''))
+          failed.push(d.name + '：' + pluginFailureReason(r))
+          notePluginEnvFailure(d.id, 'install', env)
+          // 构建脚本审批是全局门禁：第一个插件撞上后，后面的插件会重放同一棵依赖树、
+          // 报同一份错。停在第一个，但**必须把后面没轮到的插件也记进重试** —— 本版本的
+          // 自动代装已经记账（pluginAutoInstallTriedVersion），漏记就永远不会再补装。
+          if (env && env.kind === 'build-approval') {
+            const rest = todo.slice(i + 1)
+            for (const x of rest) notePluginEnvFailure(x.id, 'install', env)
+            if (rest.length) failed.push(rest.map((x) => x.name).join('、') + ' 因同一原因未安装')
+            // 向导这一屏没有恢复按钮，只说"失败"等于把人卡在这里：给出真实可点的下一步。
+            failed.push('打开控制台「插件管理」页，点「允许构建并重试」即可继续这批安装')
+            pluginSetup.done += 1 + rest.length
+            pluginSetup.current = ''
+            broadcastState()
+            break
+          }
+        }
+        pluginSetup.done++
+        broadcastState()
+      }
+    }
+    noteLauncherPhase(cancelled ? '已跳过预装插件，正在启动服务' : '插件已装好，正在重启服务让它们生效')
     pluginSetup.current = '启动 DSH，使插件生效'
+    if (typeof setPluginSetupDetail === 'function') setPluginSetupDetail(cancelled ? '已跳过剩余插件，正在启动 DSH…' : '插件已安装完成，正在启动 DSH…')
     broadcastState()
     // 同一批只在这里启动一次。即使全失败，pnpm 也可能改了依赖；不能把服务留在停止状态。
     stopped = false // applyPluginChange 自己负责一次启动；不能因失败再重复启动
     const started = installed.length
       ? await applyPluginChange('install', '', { name: installed.join('、'), profile: market.PROFILE_NAME, logTag: 'plugins', label: '已装好的预装插件' })
-      : await handleStart() // 全失败只恢复基础服务，绝不发“插件已安装”的通知
+      : await handleStart() // 全失败或跳过只恢复基础服务，绝不发“插件已安装”的通知
     if (!started) failed.push('插件安装已结束，但 DSH 启动失败，请查看控制台日志')
     if (failed.length) {
       log('plugins: 自动安装失败 ' + failed.join('；'))
@@ -5983,6 +6190,7 @@ async function runAutoInstallPlugins() {
     pluginSetup.completed = true
     pluginSetup.current = ''
     recommendedAutoInstalling = false
+    if (typeof endPluginSetupLive === 'function') endPluginSetupLive(setupLive)
     releaseProfileOp()
     invalidatePluginInventory()
     broadcastState()
@@ -6304,9 +6512,18 @@ async function dispatchManagedPluginAction(id, action, opts = {}) {
     return { ok: false, error: '未知操作：' + pid + '/' + act }
   }
   if (pid === 'dshmarket') {
-    if (act === 'install') return installManagedMarket({ defer })
-    if (act === 'reinstall') return reinstallManagedMarket({ defer })
-    if (act === 'uninstall') return uninstallManagedMarket({ defer })
+    if (act === 'install' || act === 'update' || act === 'reinstall' || act === 'uninstall' || act === 'grant-install' || act === 'grant-update') {
+      if (!defer) {
+        const stop = await stopServiceForPluginChange()
+        if (!stop.ok) return stop
+      }
+      if (act === 'install') return installManagedMarket({ defer, action: 'install' })
+      if (act === 'update') return installManagedMarket({ force: true, defer, action: 'update' })
+      if (act === 'reinstall') return reinstallManagedMarket({ defer })
+      if (act === 'grant-install') return installManagedMarket({ defer, grantExemption: true, action: 'install' })
+      if (act === 'grant-update') return installManagedMarket({ force: true, defer, grantExemption: true, action: 'update' })
+      return uninstallManagedMarket({ defer })
+    }
     if (act === 'enable' || act === 'disable') {
       if (!market.getState().installed) return { ok: false, error: '插件市场尚未安装' }
       const r = pluginSwitch.setEnabled(market.PLUGIN_NAME, act === 'enable')
@@ -6395,11 +6612,11 @@ function pluginGateVerdict(npmName, targetVersion) {
   const cached = npmVersionCache.get(name) || {}
   const unknown = (reason) => ({ state: 'unknown', dshVersion, peers: [], reason })
   if (!dshVersion || !semver.valid(dshVersion)) return unknown('no-dsh-version')
-  if (!target || cached.version !== target || !cached.peerDependencies) return unknown('no-manifest')
+  if (!target || cached.version !== target || (!cached.peerDependencies && !cached.engines)) return unknown('no-manifest')
   if (pluginCompat.isExempted(profileVersionExemptions(), name + '@' + target, dshVersion)) {
     return { state: 'exempt', dshVersion, peers: [], reason: 'exempted' }
   }
-  const verdict = pluginCompat.evaluateManifestPeers({ peerDependencies: cached.peerDependencies }, dshVersion)
+  const verdict = pluginCompat.evaluateManifestPeers({ peerDependencies: cached.peerDependencies, engines: cached.engines }, dshVersion)
   if (verdict.compatible) return { state: 'ok', dshVersion, peers: [], reason: 'compatible' }
   return { state: 'gated', dshVersion, peers: verdict.peers, reason: 'incompatible' }
 }
@@ -6477,6 +6694,17 @@ function buildPluginCatalog(marketState, notes) {
     return issue ? pluginActivation.describeActivationIssue(issue) : ''
   }
 
+  const versionErrorOf = (key) => (typeof npmVersionErrors !== 'undefined' && npmVersionErrors && typeof npmVersionErrors.get === 'function')
+    ? (npmVersionErrors.get(key) || '')
+    : ''
+  const marketInstalledVer = m.installedPackageVersion || cleanInstalledVersion(m.version)
+  const marketLatest = (npmVersionCache.get(market.PLUGIN_NAME) || {}).version || ''
+  const marketOutdated = !!(m.installed && marketInstalledVer && marketLatest)
+    && (semver.valid(marketInstalledVer) && semver.valid(marketLatest)
+      ? semver.lt(marketInstalledVer, marketLatest)
+      : marketInstalledVer !== marketLatest)
+  const marketGate = pluginGateVerdict(market.PLUGIN_NAME, marketLatest)
+  const marketGated = marketGate.state === 'gated'
   const marketDisabled = !!m.installed && pluginSwitch.isDisabled(market.PLUGIN_NAME)
   const marketToggle = !!m.installed && pluginSwitch.canToggle(market.PLUGIN_NAME)
   const marketStatus = unresolvedStatus(market.PLUGIN_NAME, marketBusy
@@ -6484,12 +6712,17 @@ function buildPluginCatalog(marketState, notes) {
     : (m.error
       ? { label: '操作失败', tone: 'error' }
       : (m.installed
-        ? (marketDisabled ? { label: '已关闭', tone: 'muted' } : { label: marketToggle ? '已启用' : '已安装', tone: 'ok' })
+        ? (marketDisabled ? { label: '已关闭', tone: 'muted' } : (marketOutdated ? { label: '可更新', tone: 'warn' } : { label: marketToggle ? '已启用' : '已安装', tone: 'ok' }))
         : { label: '未安装', tone: 'muted' })))
+  if (marketGated && marketStatus && !marketStatus.title) marketStatus.title = pluginGateReason('插件市场', marketLatest, marketGate)
   const marketActions = pluginCardActions({
     busy: marketBusy,
     installed: !!m.installed,
+    outdated: marketOutdated,
+    latestVersion: marketLatest,
     name: '插件市场',
+    gateState: marketGate.state,
+    grantBody: marketGated ? pluginGateConfirmBody('插件市场', marketLatest, marketGate) : '',
     uninstallTitle: '卸载插件市场？',
     uninstallBody: '会重启 DSH 服务，正在运行的会话会中断；之后可随时重新安装。',
   })
@@ -6558,6 +6791,7 @@ function buildPluginCatalog(marketState, notes) {
       version: installedVersion, // 展示真实版本，不展示 ^1.2.6 这种依赖范围
       latestVersion: latest,
       outdated,
+      versionCheckError: versionErrorOf(d.officialDsh && dshVersion ? d.npm + '@' + dshVersion : d.npm),
       // 门禁预判结果（只读）：state='gated' 时界面必须写"需授权…"，不能承诺点一下就更新好。
       // peers 只带不满足的那几条，用于 tooltip 与确认正文。
       gate: {
@@ -6594,9 +6828,16 @@ function buildPluginCatalog(marketState, notes) {
       repo: pluginRepoOf('dshmarket'),
       installed: !!m.installed,
       enabled: !!m.installed && !marketDisabled,
-      version: m.version || '',
-      latestVersion: m.version || '',
-      outdated: false,
+      version: marketInstalledVer || m.version || '',
+      latestVersion: marketLatest,
+      outdated: marketOutdated,
+      versionCheckError: versionErrorOf(market.PLUGIN_NAME),
+      gate: {
+        state: marketGate.state,
+        dshVersion: marketGate.dshVersion,
+        targetVersion: marketLatest,
+        peers: marketGate.peers || [],
+      },
       payloadReady: true,
       busy: marketAct || m.busy || '', // 动作忙态覆盖到重启结束（旧实现只写 m.busy，动作期间开关仍可点）
       error: m.error || '',
@@ -6791,6 +7032,11 @@ async function restartDshForConsole() {
 function openDshOrConsole() {
   // 闸门开启时服务本来就起不来：把控制台的闸门页推到前台，别把用户丢到离线页
   if (nodeGateState().needed) { showConsolePage('main'); return }
+  // 正在安装预装插件时服务暂缓启动：落回向导进度屏，让用户看到实时进度而不是离线说明页
+  if ((typeof pluginSetup !== 'undefined' && pluginSetup.running) || (typeof pluginSetupMeta !== 'undefined' && pluginSetupMeta.preparing)) {
+    showConsolePage('wizard')
+    return
+  }
   if (envReady() && !server.blockedReason) openWebUi({ hideConsole: true })
   else showConsolePage(server.blockedReason ? 'main' : (firstRun ? 'wizard' : 'env'))
 }
@@ -6809,6 +7055,7 @@ function trayStatusLabel() {
     const pid = server.displayPid()
     return `服务：运行中${pid ? `（PID ${pid}）` : ''}`
   }
+  if (profileOpBusy()) return '服务：正在安装插件（暂缓启动）…'
   if (server.blockedReason) return '服务：已停止（端口被占用）'
   return autoRestartStopped ? '服务：已停止（自动恢复已停止）' : '服务：已停止'
 }
@@ -7559,6 +7806,8 @@ function webPushState() {
     themeTokens: consoleIsOpen() ? lastConsoleThemeTokensJson : lastDshThemeTokensJson,
     launcherVersion: app.getVersion(),
     service: servicePhase(),
+    pluginBusy: profileOpBusy(),
+    pluginSetupRunning: !!((typeof pluginSetup !== 'undefined' && pluginSetup.running) || (typeof pluginSetupMeta !== 'undefined' && pluginSetupMeta.preparing)),
     // DSH 独立窗口的「处理插件冲突」按钮：与控制台主页面同一个状态源
     pluginRecovery: (() => {
       const pu = pluginUiState()
@@ -7764,6 +8013,8 @@ function reasonForPhase(phase) {
   if (server.authPending && server.running()) return 'auth' // 自重启后继在服务，但拿不到它的访问凭据
   if (phase === 'starting') return 'start'
   if (phase === 'restarting') return 'restart'
+  // 插件安装/卸载正在改写 profile 期间服务处于暂缓停止态：绝不能显示「服务未启动」，必须展示插件进度说明页。
+  if (phase === 'stopped' && typeof profileOpBusy === 'function' && profileOpBusy()) return 'plugin'
   // 启动失败已分类 → 换成"带一个动作"的状态页（文案与动作都由 recovery-plan.js 派生）。
   // 判在 failed/offline 之前：这两个通用页对插件类失败只能给出"再启动一次"，而那必然再失败一次。
   const scenario = recoveryPlanNow().scenario
@@ -8219,6 +8470,12 @@ async function webReloadPane(id) {
   if (!wc || wc.isDestroyed()) return
   tab.blank = false
   webPushState()
+  // 插件操作正在改写 profile 且服务未运行：绝不绕过 profile 锁强行启动 DSH，继续留在插件加载说明页并推送最新进度。
+  if (!server.running() && profileOpBusy()) {
+    try { wc.loadURL(loadingUrl('plugin', tab.id, loadingParams())) } catch { /* noop */ }
+    if (typeof pushLoadingProgress === 'function') pushLoadingProgress()
+    return
+  }
   // 服务没在跑 → 走统一启动入口（幂等；服务已在运行则直接返回，不打断会话）。
   // 若端口被占/环境未就绪，handleStart 会置 blockedReason / startWhenReady，控制台可据此处理。
   if (!server.running()) await handleStart()
@@ -8542,6 +8799,13 @@ function stateJson() {
     version: app.getVersion(),
     firstRun: firstRun,
     pluginSetup: { ...pluginSetup, choice: Config.pluginSetupChoice, selectedIds: Config.pluginSetupSelectedIds, declined: pluginSetupDeclinedIds() },
+    pluginSetupLive: {
+      preparing: !!pluginSetupMeta.preparing,
+      startedAt: pluginSetupMeta.startedAt || 0,
+      detail: pluginSetupMeta.detail || '',
+      cancelling: !!pluginSetupMeta.cancelling,
+      log: pluginSetupMeta.log.slice(-40),
+    },
     pluginSetupPlugins: pluginSetupPlugins(),
     autostart: autostartEnabled(),
     notify: Config.notify,
@@ -8866,7 +9130,10 @@ function effectiveFeishuWebhook() {
 // webhook 失效、参数错误等重试也没用，直接失败（避免把同一份日志反复灌进群里）。
 async function sendToFeishu(text, hook) {
   const url = hook || effectiveFeishuWebhook()
-  const res = await fetch(url, {
+  const fetchFn = (typeof electronNet !== 'undefined' && electronNet && typeof electronNet.fetch === 'function')
+    ? electronNet.fetch.bind(electronNet)
+    : fetch
+  const res = await fetchFn(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ msg_type: 'text', content: { text } }),
@@ -9838,6 +10105,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         // 凡是会改 profile 的入口一律走 profile 写锁：并发改写同一份依赖树是
         // "装完插件 DSH 就起不来" 的直接来源（详见 PROFILE_BUSY_ERROR 上方的说明）。
         case 'pluginsSetSetupChoice': return JSON.stringify(setPluginSetupChoice(value && value.choice, value && value.selectedIds))
+        case 'pluginsCancelSetup': return JSON.stringify(cancelPluginSetup())
         case 'pluginsGetState': return JSON.stringify(buildPluginCatalog(market.getState(), Config.pluginNotes))
         case 'pluginCheckUpdates': return JSON.stringify(await checkManagedPluginUpdates(value && typeof value === 'object' ? value : {}))
         case 'pluginSetNote': return JSON.stringify(setManagedPluginNote(value && value.id, value && value.text))
@@ -9965,6 +10233,11 @@ function requestExit(reason = 'tray') {
           try { envInstall.cancelInstall() } catch (err) { log('退出收尾：取消安装任务失败：' + ((err && err.message) || String(err))) }
         }
       } catch { /* 读不到任务状态不阻断退出 */ }
+      // 若正在安装预装插件：一并终止子进程，避免 pnpm 带着子树继续改写 profile
+      if (typeof pluginSetupAbort !== 'undefined' && pluginSetupAbort) {
+        log('退出收尾：取消正在进行的预装插件安装')
+        try { pluginSetupAbort.abort() } catch { /* noop */ }
+      }
       if (dshUpdater.getState().status === 'updating') {
         log('退出收尾：DSH 更新尚未完成 —— 更新事务已落盘，下次启动会按事务状态自愈')
         notify('DeepSeek Harness', 'DSH 更新尚未完成，退出后下次启动会自动修复', undefined, 'recovery')
@@ -10916,7 +11189,7 @@ function init() {
     statePath: path.join(HOME, 'dshl', 'dsh-update-state.json'),
   })
   // 插件市场（market.js）：把 dshmarket 装进 DSH 的 web profile（dsh plugin add/remove 薄封装）
-  market.initMarket({ home: realHome, envDetect, log })
+  market.initMarket({ home: realHome, envDetect, log, getConfig: () => Config })
   pluginSwitch.initPluginSwitch({ home: HOME, log, resolveInstallPackageDir: resolveShippedBundleDir })
   // dsh CLI 薄封装：桌面壳登录辅助等仍需往 profile 里装 link: 包（dsh-cli.js）
   dshCli.initCli({ home: realHome, envDetect, log })
@@ -10952,9 +11225,17 @@ function init() {
     }
     if (Config.pluginSetupChoice === 'pending') showConsolePage('wizard')
     if (args.console && Config.pluginSetupChoice !== 'pending') showConsolePage('main')
-    // 先完成基础服务启动，避免启动准备与 pnpm 改 profile 交叉。
-    const started = await handleStart()
-    if (started) await maybeAutoInstallRecommendedPlugins()
+    // 有待安装的预装插件且服务尚未运行：先装插件再启动一次 DSH，省掉一次冷启动+立刻停服。
+    if (hasPendingAutoInstallPlugins() && !server.running()) {
+      markPluginSetupPreparing('正在准备安装预装插件…')
+      webLoadTabs('plugin')
+      await maybeAutoInstallRecommendedPlugins()
+      if (!server.running()) await handleStart()
+    } else {
+      // 先完成基础服务启动，避免启动准备与 pnpm 改 profile 交叉。
+      const started = await handleStart()
+      if (started) await maybeAutoInstallRecommendedPlugins()
+    }
     void maybeRemoveRetiredPlugins() // 退役清理与新装不同，不改变用户的插件安装选择
     if (!server.running() && !SELF_TEST) void refreshWebUiPhase() // 启动失败：说明页切换为对应状态（未启动/卡住等）
   })()

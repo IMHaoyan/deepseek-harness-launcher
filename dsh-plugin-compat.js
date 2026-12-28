@@ -45,12 +45,25 @@ function isDshPeer(name) {
 }
 
 /**
- * 一个插件的 peer 声明在目标 DSH 版本下满不满足（纯函数）。
+ * 一个插件的 dsh 兼容声明在目标 DSH 版本下满不满足（纯函数）。
+ * 规则与 @deepseek-ai/dsh-app-boot 的 evaluatePluginCompatibility 完全一致：
+ *   - 只要 manifest 自身声明了 `engines.dsh`，就**单独由它决定**（忽略 peerDependencies；且 workspace:* 不算合法）；
+ *   - 否则才检查所有 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` peerDependencies（workspace:^/~/* 跟随运行时）。
+ * 漏掉 `engines.dsh` 会让 DSH 0.4+ 的插件在预判时误报「兼容」、安装时才被门禁整条拒绝。
  * @param {object} manifest 插件自己的 package.json
  * @param {string} targetVersion 目标 dsh 版本
  * @returns {{compatible:boolean, peers:Array<{name:string,range:string}>}} peers = 不满足的那些
  */
 function evaluateManifestPeers(manifest, targetVersion) {
+  const engines = manifest && manifest.engines
+  if (engines && typeof engines === 'object' && !Array.isArray(engines)
+    && Object.prototype.hasOwnProperty.call(engines, 'dsh')) {
+    const range = engines.dsh
+    const ok = typeof range === 'string' && range.trim() !== ''
+      && !!semver.valid(targetVersion)
+      && semver.satisfies(targetVersion, range, { includePrerelease: true })
+    return ok ? { compatible: true, peers: [] } : { compatible: false, peers: [{ name: 'engines.dsh', range: String(range) }] }
+  }
   const deps = manifest && manifest.peerDependencies
   if (!deps || typeof deps !== 'object') return { compatible: true, peers: [] }
   const peers = []
