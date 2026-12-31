@@ -113,7 +113,7 @@ function walkDir(dir, prefix, out) {
   return out
 }
 
-/** 该进包的仓库文件：build.files 的具名文件 + wwwroot/** + assets/**（assets/node-dist 走 extraResources，不进 asar）。 */
+/** 该进包的仓库文件：build.files 的具名文件 + wwwroot/** + assets/**（node-dist 与 dshl-desktop-signin 走 extraResources，不进 asar）。 */
 function packagedSources() {
   const rels = []
   for (const entry of pkg.build.files || []) {
@@ -122,7 +122,7 @@ function packagedSources() {
   }
   for (const rel of walkDir(path.join(root, 'wwwroot'), 'wwwroot/', [])) rels.push(rel)
   for (const rel of walkDir(path.join(root, 'assets'), 'assets/', [])) {
-    if (rel.startsWith('assets/node-dist/')) continue
+    if (rel.startsWith('assets/node-dist/') || rel.startsWith('assets/dshl-desktop-signin/')) continue
     rels.push(rel)
   }
   return rels
@@ -198,6 +198,25 @@ function main() {
     }
   } finally {
     fs.closeSync(session.fd)
+  }
+
+  // extraResources 落点校验：node-dist 与 dshl-desktop-signin 必须随包带齐并与源目录一致
+  const resDir = path.join(dist, 'win-unpacked', 'resources')
+  const packedNodeDist = path.join(resDir, 'node-dist')
+  if (!fs.existsSync(packedNodeDist)) {
+    problems.push('win-unpacked/resources/node-dist 缺失')
+  } else {
+    const entries = fs.readdirSync(packedNodeDist)
+    if (!entries.some((n) => /\.(msi|zip)$/i.test(n))) {
+      problems.push('win-unpacked/resources/node-dist 缺少内置 Node 安装包')
+    }
+  }
+  const packedSignin = path.join(resDir, 'dshl-desktop-signin', 'lib', 'index.js')
+  const srcSignin = path.join(root, 'assets', 'dshl-desktop-signin', 'lib', 'index.js')
+  if (!fs.existsSync(packedSignin)) {
+    problems.push('win-unpacked/resources/dshl-desktop-signin/lib/index.js 缺失')
+  } else if (fs.existsSync(srcSignin) && Buffer.compare(fs.readFileSync(packedSignin), fs.readFileSync(srcSignin)) !== 0) {
+    problems.push('win-unpacked/resources/dshl-desktop-signin/lib/index.js 与仓库源码不一致')
   }
   report(problems)
   return problems

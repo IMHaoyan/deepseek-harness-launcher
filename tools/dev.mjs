@@ -73,7 +73,14 @@ function changedName(prev, cur) {
 }
 
 const UI_FILES = ['index.html', ...COPIED]
-const MAIN_FILES = ['main.js', 'console-surface.js', 'preload.js', 'browser-preload.js', 'updater.js', 'dsh-update.js', 'env-detect.js', 'env-install.js', 'redact.js', 'run-guard.js', 'lifecycle.js', 'workspace-map.js', 'health.js', 'boot-failure.js', 'diagnostics.js', 'market.js', 'bridge.js', 'update-window.js', 'changelog.js', 'notify-policy.js', 'crash-note.js', 'start-progress.js', 'service-stop-guard.js', 'service-handover.js', 'package.json']
+const pkgFiles = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+    return (pkg.build && Array.isArray(pkg.build.files) ? pkg.build.files : [])
+      .filter((f) => typeof f === 'string' && !f.startsWith('!') && !f.includes('*') && f.endsWith('.js'))
+  } catch { return ['main.js'] }
+})()
+const MAIN_FILES = [...new Set([...pkgFiles, 'package.json'])]
 
 // ---------- electron 子进程管理 ----------
 const electronExe = join(root, 'node_modules', 'electron', 'dist', 'electron.exe')

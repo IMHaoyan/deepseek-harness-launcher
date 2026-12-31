@@ -86,14 +86,16 @@ function parsePatchRows(text) {
         insertIndent = null
       }
       if (indent === 0) {
-        let next = ''
         for (let probe = index + 1; probe < lines.length; probe += 1) {
           const candidate = lines[probe].replace(/#.*$/u, '')
           if (candidate.trim() === '') continue
-          next = candidate
-          break
+          const probeIndent = lines[probe].length - lines[probe].trimStart().length
+          if (probeIndent === 0) break
+          if (/^\s+disabled:\s*true\s*$/u.test(candidate)) {
+            if (!foreignDisables.includes(id[1])) foreignDisables.push(id[1])
+            break
+          }
         }
-        if (/^\s+disabled:\s*true\s*$/u.test(next) && !foreignDisables.includes(id[1])) foreignDisables.push(id[1])
       }
     }
   }
@@ -107,12 +109,29 @@ function parsePatchRows(text) {
  * 仍然只做行级扫描（不引 YAML 依赖）：条目内 2 空格缩进的 `disabled:` 才是这条目的开关值，
  * `config:` 下的更深缩进不会被误读。
  */
+let batchPatchState = null // 批量写事务：{ file, text, dirty }；存在时读写走内存，结束时仅落盘并轮转备份一次
+
+function readPatchRaw(patchPath) {
+  if (batchPatchState && batchPatchState.file === patchPath) return batchPatchState.text
+  try { return fs.readFileSync(patchPath, 'utf8') } catch { return null }
+}
+
+function commitPatchRaw(patchPath, text) {
+  if (batchPatchState && batchPatchState.file === patchPath) {
+    assertPatchShape(text)
+    batchPatchState.text = text
+    batchPatchState.dirty = true
+    return
+  }
+  writePatchAtomic(patchPath, text)
+}
+
 function readPatchState(patchPath = defaultPatchPath()) {
   const disables = []
   const forced = []
   const inserts = []
-  let lines = []
-  try { lines = fs.readFileSync(patchPath, 'utf8').split(/\r?\n/u) } catch { return { disables, forced, inserts } }
+  const raw = readPatchRaw(patchPath)
+  const lines = raw === null ? [] : raw.split(/\r?\n/u)
   let entry = null // { id, disabled: boolean|null }
   let inInsert = false
   const flush = () => {
@@ -122,21 +141,22 @@ function readPatchState(patchPath = defaultPatchPath()) {
     entry = null
   }
   for (const line of lines) {
-    if (/^- insert:\s*$/u.test(line)) { flush(); inInsert = true; continue }
-    if (/^- /u.test(line)) {
+    const clean = line.replace(/\s+#.*$/u, '')
+    if (/^- insert:\s*$/u.test(clean)) { flush(); inInsert = true; continue }
+    if (/^- /u.test(clean)) {
       inInsert = false
       flush()
-      const row = /^- id: ['"]?([A-Za-z0-9_.-]+)['"]?\s*$/u.exec(line)
+      const row = /^- id: ['"]?([A-Za-z0-9_.-]+)['"]?\s*$/u.exec(clean)
       if (row !== null) entry = { id: row[1], disabled: null }
       continue
     }
     if (inInsert) {
-      const insertRow = /^ {4}- id: ([A-Za-z0-9_.-]+)/u.exec(line)
+      const insertRow = /^ {4}- id: ([A-Za-z0-9_.-]+)/u.exec(clean)
       if (insertRow !== null) inserts.push(insertRow[1])
       continue
     }
     if (entry) {
-      const value = /^ {2}disabled:\s*(true|false)\s*$/u.exec(line) // 恰好 2 空格：条目自己的键
+      const value = /^ {2}disabled:\s*(true|false)\s*$/u.exec(clean) // 恰好 2 空格：条目自己的键
       if (value !== null) entry.disabled = value[1] === 'true'
     }
   }
@@ -238,12 +258,15 @@ function hasClientPart(packageName, explicitProfileDir = '') {
 }
 
 function isDisabled(packageName, explicitProfileDir = '') {
-  if (isMarketDisabled(packageName)) return true
+  if (!explicitProfileDir && isMarketDisabled(packageName)) return true
   const rows = rowIdsForPackage(packageName, explicitProfileDir)
-  if (!rows.length) return false
-  if (!bundleActive(packageName)) return true
-  const state = readPatchState(defaultPatchPath())
-  return rows.some((id) => state.disables.includes(id))
+  const carriers = carrierDisableIds(packageName, explicitProfileDir)
+  if (!rows.length && !carriers.length) return false
+  if (!explicitProfileDir && !bundleActive(packageName)) return true
+  const patchPath = explicitProfileDir ? path.join(explicitProfileDir, 'cordis.patch.yml') : defaultPatchPath()
+  const state = readPatchState(patchPath)
+  if (rows.length) return rows.some((id) => state.disables.includes(id))
+  return carriers.every((id) => state.forced.includes(id))
 }
 
 /** 原子落盘：同目录临时文件 → rename；失败抛错（调用方决定语义）。 */
@@ -303,13 +326,18 @@ function rowBlock(rowId, disabled) {
 function findEntryBlocks(lines, rowId) {
   const blocks = []
   for (let start = 0; start < lines.length; start += 1) {
-    const head = /^- id: ['"]?([A-Za-z0-9_.-]+)['"]?\s*$/u.exec(lines[start])
+    const cleanHead = lines[start].replace(/\s+#.*$/u, '')
+    const head = /^- id: ['"]?([A-Za-z0-9_.-]+)['"]?\s*$/u.exec(cleanHead)
     if (head === null || head[1] !== rowId) continue
     let end = lines.length
     for (let probe = start + 1; probe < lines.length; probe += 1) {
       const line = lines[probe]
       if (line.trim() === '' || /^[ \t]*#/u.test(line)) continue
       if (/^- /u.test(line) || /^[^\s]/u.test(line)) { end = probe; break }
+    }
+    // 紧邻下一条目前的前导注释/空行归下一条目所有，不纳入当前块以免删块时误删注释
+    while (end > start + 1 && (lines[end - 1].trim() === '' || /^[ \t]*#/u.test(lines[end - 1]))) {
+      end -= 1
     }
     blocks.push({ start, end })
     start = end - 1
@@ -320,7 +348,8 @@ function findEntryBlocks(lines, rowId) {
 /** 条目内自己的开关行（恰好 2 空格缩进）。config 下的深缩进不会被误认。 */
 function disabledLineIndex(lines, block) {
   for (let index = block.start + 1; index < block.end; index += 1) {
-    if (/^ {2}disabled:\s*(?:true|false)\s*$/u.test(lines[index])) return index
+    const clean = lines[index].replace(/\s+#.*$/u, '')
+    if (/^ {2}disabled:\s*(?:true|false)\s*$/u.test(clean)) return index
   }
   return -1
 }
@@ -347,8 +376,8 @@ function lineEndingOf(text) {
 }
 
 function readPatchLines(patchPath) {
-  let text = ''
-  try { text = fs.readFileSync(patchPath, 'utf8') } catch { return null }
+  const text = readPatchRaw(patchPath)
+  if (text === null) return null
   return { text, lines: text.split(/\r?\n/u) }
 }
 
@@ -369,7 +398,7 @@ function setRowDisabled(patchPath, rowId, disabled) {
     if (at >= 0) lines[at] = value
     else lines.splice(block.start + 1, 0, value)
   }
-  writePatchAtomic(patchPath, lines.join(lineEndingOf(text)))
+  commitPatchRaw(patchPath, lines.join(lineEndingOf(text)))
   return { ok: true, error: '' }
 }
 
@@ -389,7 +418,8 @@ function clearRowDisabled(patchPath, rowId, onlyValue) {
   for (const block of blocks) {
     const at = disabledLineIndex(lines, block)
     if (at < 0) continue
-    if (onlyValue && !new RegExp(`^ {2}disabled:\\s*${onlyValue}\\s*$`, 'u').test(lines[at])) continue
+    const cleanAt = lines[at].replace(/\s+#.*$/u, '')
+    if (onlyValue && !new RegExp(`^ {2}disabled:\\s*${onlyValue}\\s*$`, 'u').test(cleanAt)) continue
     drop.add(at)
     // 删掉开关行后只剩 `- id:` 本身 → 这是本工具写的裸行，整块清掉
     const rest = []
@@ -404,7 +434,7 @@ function clearRowDisabled(patchPath, rowId, onlyValue) {
   }
   if (!drop.size) return { ok: true, error: '' }
   const next = lines.filter((_, index) => !drop.has(index)).join(lineEndingOf(text))
-  writePatchAtomic(patchPath, withPlaceholderRestored(next))
+  commitPatchRaw(patchPath, withPlaceholderRestored(next))
   return { ok: true, error: '' }
 }
 
@@ -422,23 +452,23 @@ function withPlaceholderRestored(text) {
  * so the placeholder is commented out exactly once.
  */
 function appendPatchEntry(patchPath, block) {
-  let text = ''
-  try { text = fs.readFileSync(patchPath, 'utf8') } catch { /* created below */ }
+  const raw = readPatchRaw(patchPath)
+  const text = raw === null ? '' : raw
   const core = text.trim()
   if (core === '') {
-    writePatchAtomic(patchPath, block)
+    commitPatchRaw(patchPath, block)
     return { ok: true, error: '' }
   }
   const withoutComments = text.replace(/^[ \t]*#.*$/gmu, '').trim()
   if (withoutComments === '') {
     const next = text.endsWith('\n') ? text : `${text}\n`
-    writePatchAtomic(patchPath, `${next}${block}`)
+    commitPatchRaw(patchPath, `${next}${block}`)
     return { ok: true, error: '' }
   }
   if (withoutComments === '[]' || withoutComments === '[ ]') {
     const commented = text.replace(/^[ \t]*\[[ \t]*\][ \t]*(?:#.*)?(?:\r?\n|$)/mu, '# []\n')
     const next = commented.endsWith('\n') ? commented : `${commented}\n`
-    writePatchAtomic(patchPath, `${next}${block}`)
+    commitPatchRaw(patchPath, `${next}${block}`)
     return { ok: true, error: '' }
   }
   const contentLines = text.split(/\r?\n/u)
@@ -453,7 +483,7 @@ function appendPatchEntry(patchPath, block) {
     return { ok: false, error: 'cordis.patch.yml 不是合法的顶层条目列表，拒绝自动追加' }
   }
   const next = text.endsWith('\n') ? text : `${text}\n`
-  writePatchAtomic(patchPath, `${next}${block}`)
+  commitPatchRaw(patchPath, `${next}${block}`)
   return { ok: true, error: '' }
 }
 
@@ -538,6 +568,7 @@ function clearPersistedDisabled(packageName) {
 
 /** Turn one installed bundle plugin on/off through the user patch layer. */
 function setEnabled(packageName, enabled) {
+  const prevBatch = batchPatchState
   try {
     const rows = rowIdsForPackage(packageName)
     const carriers = carrierDisableIds(packageName)
@@ -546,10 +577,10 @@ function setEnabled(packageName, enabled) {
       try { ensureProfileBundle(path.dirname(profileManifestPath()), packageName, { resolveInstallPackageDir }) }
       catch (error) { return { ok: false, error: '无法登记插件 bundle：' + error.message } }
     }
-    // 先记 durable 选择，再写 patch：中途崩溃时下次 reconcile 会按选择补全。
-    const persisted = persistDisabled(packageName, !enabled)
-    if (persisted && persisted.ok === false) return { ok: false, error: persisted.error || '无法保存启停状态' }
     const patchPath = defaultPatchPath()
+    let initialText = null
+    try { initialText = fs.readFileSync(patchPath, 'utf8') } catch { initialText = null }
+    batchPatchState = { file: patchPath, text: initialText, dirty: false }
     for (const rowId of rows) {
       const result = enabled ? enableRow(patchPath, rowId) : disableRow(patchPath, rowId)
       if (!result.ok) return result
@@ -558,11 +589,28 @@ function setEnabled(packageName, enabled) {
       const result = enabled ? stripForceRows(patchPath, rowId) : forceEnableRow(patchPath, rowId)
       if (!result.ok) return result
     }
+    const finalText = batchPatchState.text
+    const dirty = batchPatchState.dirty
+    batchPatchState = prevBatch
+    const wasMarketDisabled = isMarketDisabled(packageName)
+    // 先记 durable 选择，再一次性原子写盘（只轮转 1 次备份，不冲毁操作前原始备份；落盘失败回滚 durable）。
+    const persisted = persistDisabled(packageName, !enabled)
+    if (persisted && persisted.ok === false) return { ok: false, error: persisted.error || '无法保存启停状态' }
+    if (dirty && typeof finalText === 'string') {
+      try {
+        writePatchAtomic(patchPath, finalText)
+      } catch (writeErr) {
+        try { persistDisabled(packageName, wasMarketDisabled) } catch { /* noop */ }
+        throw writeErr
+      }
+    }
     return { ok: true, rows, carriers }
   } catch (err) {
     const message = (err && err.message) || String(err)
     log('补丁层写入失败：' + message)
     return { ok: false, error: '补丁层写入失败：' + message }
+  } finally {
+    batchPatchState = prevBatch
   }
 }
 
@@ -664,6 +712,7 @@ module.exports = {
   reconcileDisabledPackages,
   setEnabled,
   clearPersistedDisabled,
+  pruneCarrierForces,
   pruneRows,
   removeRows,
   defaultPatchPath,

@@ -111,7 +111,25 @@ function preferredPnpmCandidate(candidates) {
 }
 
 function readTextSafe(file) {
-  try { return fs.readFileSync(file, 'utf8') } catch { return '' }
+  if (!file || /\.exe$/i.test(file)) return ''
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const buf = Buffer.alloc(4096)
+    const n = fs.readSync(fd, buf, 0, 4096, 0)
+    return buf.toString('utf8', 0, n)
+  } catch { return '' } finally {
+    try { if (fd !== undefined) fs.closeSync(fd) } catch { /* noop */ }
+  }
+}
+
+function safeSemverRcompare(a, b) {
+  const va = semver.valid(a)
+  const vb = semver.valid(b)
+  if (va && vb) return semver.rcompare(va, vb)
+  if (va) return -1
+  if (vb) return 1
+  return String(b || '').localeCompare(String(a || ''))
 }
 
 // 判断 PATH 上这个 pnpm 的来源：Corepack shim / npm 全局 / 其他 PATH 安装。
@@ -349,7 +367,8 @@ function nodeCandidates(extra = []) {
     const base = managedNodeDir()
     const dirs = fs.readdirSync(base)
       .map((d) => d.replace(/^v/, ''))
-      .sort((a, b) => semver.rcompare(a, b))
+      .filter((d) => semver.valid(d))
+      .sort(safeSemverRcompare)
     for (const d of dirs) {
       const bin = path.join(base, d, IS_WIN ? 'node.exe' : 'node')
       if (fs.existsSync(bin)) list.push({ path: bin, source: 'managed' })
@@ -570,7 +589,7 @@ function detectDshEntries() {
     }
   }
   if (npxEntries.length) {
-    npxEntries.sort((a, b) => semver.rcompare(a.version || '0.0.0', b.version || '0.0.0'))
+    npxEntries.sort((a, b) => safeSemverRcompare(a.version || '0.0.0', b.version || '0.0.0'))
     entries.push(npxEntries[0])
   }
   return { entries, sourceFound }
@@ -811,6 +830,11 @@ let cache = { at: 0, seq: 0, report: null }
 let inFlight = null // 非强制检测共享同一个在途 Promise，避免 onTick 每 2s 堆积并发探测
 
 async function detectEnv(force = false) {
+  if (force) {
+    // 强制重探时失效子缓存，避免外部刚装好 MSI 或修改 .npmrc 后仍读到旧值
+    msiNodeMemo = undefined
+    npmPrefixMemo = { key: '\u0000', value: '' }
+  }
   if (!force && cache.report && Date.now() - cache.at < CACHE_MS) return cache.report
   if (!force && inFlight) return inFlight
   const mySeq = ++detectSeq

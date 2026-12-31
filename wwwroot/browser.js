@@ -197,14 +197,15 @@ function parseResult(raw) {
   try { return JSON.parse(String(raw || '{}')); } catch { return {}; }
 }
 
-function flashRestartError(reason) {
+function flashRestartError(reason, isStart) {
   const btn = $('btnRestart');
   if (!btn) return;
   // busy / profile-busy 不是失败（另一个停止/交接或插件安装流程在途）：只提示稍候，不染红
   const soft = reason === 'busy' || reason === 'profile-busy';
+  const failWord = isStart ? '启动失败' : '重启失败';
   if (!soft) btn.classList.add('failed');
-  setRestartLabel(reason === 'profile-busy' ? '装插件中' : (soft ? '请稍候' : '重启失败'), btn);
-  btn.title = RESTART_ERR_TEXT[reason] || '重启失败：打开 DSHL 控制台查看日志';
+  setRestartLabel(reason === 'profile-busy' ? '装插件中' : (soft ? '请稍候' : failWord), btn);
+  btn.title = RESTART_ERR_TEXT[reason] || (failWord + '：打开 DSHL 控制台查看日志');
   btn.disabled = true;
   if (restartErrTimer) clearTimeout(restartErrTimer);
   restartErrTimer = setTimeout(() => {
@@ -252,10 +253,15 @@ $('btnRestart').addEventListener('click', async () => {
   setActionsExpanded(false);
   const btn = $('btnRestart');
   if (btn.disabled) return;
+  const isStart = (state.service || 'ready') === 'stopped';
   btn.disabled = true; // 状态推送到达前先自锁，避免连点
-  const r = parseResult(await send('restartDsh'));
-  // 成功：保持禁用，等主进程状态推送把它切到"重启中…/重启"（避免二次点击叠出第二条流程）
-  if (r && r.ok === false) flashRestartError(r.reason);
+  try {
+    const r = parseResult(await send('restartDsh'));
+    // 成功：保持禁用，等主进程状态推送把它切到"重启中…/重启"（避免二次点击叠出第二条流程）
+    if (r && r.ok === false) flashRestartError(r.reason, isStart);
+  } catch {
+    flashRestartError('start-failed', isStart);
+  }
 });
 $('btnConsole').addEventListener('click', () => send('consoleToggle'));
 $('btnPluginRecovery').addEventListener('click', () => send('pluginRecovery'));
@@ -361,6 +367,7 @@ function applyDshThemeTokens(json) {
     // 我们的线从 （边界 − 宽度）画到边界，才能和下面的官方线是同一条；否则会右偏。
     const border = Number(payload.sidebarBorderWidth);
     if (Number.isFinite(border) && border > 0) rootStyle.setProperty('--dshl-sidebar-border-width', border + 'px');
+    else if (Number.isFinite(border) && border === 0) rootStyle.setProperty('--dshl-sidebar-border-width', '0px');
     else rootStyle.removeProperty('--dshl-sidebar-border-width');
     // 标题栏尺寸倍数不在这里算：由 state 推送里的当前可见页面缩放统一驱动（见 applyTitlebarScale）。
     // 官方打开设置/Modal 时会用 --dsw-alias-bg-mask-1 蒙层压暗页面；我们的顶栏在页面外，跟着同样压暗。

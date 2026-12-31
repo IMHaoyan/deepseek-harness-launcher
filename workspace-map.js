@@ -73,6 +73,13 @@ function filePathInWorkspace(cwd, relativePath) {
     // 必须留在工作区内：相对路径里的 .. 不能拿来枚举/打开工作区外的文件（会话渲染内容可写任意链接文本）
     const inside = path.relative(root, resolved)
     if (inside === '' || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) return ''
+    // 防符号链接 / NTFS junction 越出工作区（文件实际存在时校验真实物理路径）
+    if (fs.existsSync(root) && fs.existsSync(resolved)) {
+      const realRoot = fs.realpathSync(root)
+      const realResolved = fs.realpathSync(resolved)
+      const realInside = path.relative(realRoot, realResolved)
+      if (realInside === '' || realInside === '..' || realInside.startsWith('..' + path.sep) || path.isAbsolute(realInside)) return ''
+    }
     return resolved
   } catch {
     return ''

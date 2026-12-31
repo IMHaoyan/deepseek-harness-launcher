@@ -16,6 +16,8 @@ const MAX_DETAIL_ITEMS = 16
 const EVENTS = new Set([
   'app.started',
   'app.exit',
+  'app.exit.versionChanged',
+  'app.exit.systemEnded',
   'app.uncaught',
   'crash.previousRun',
   'env.detect',
@@ -40,6 +42,7 @@ const EVENTS = new Set([
   'update.launcher',
   'update.dsh',
   'recovery.restore',
+  'recovery.repair',
   'health.restore.manual',
   'health.capture',
   'diagnostics.saved',
@@ -68,22 +71,24 @@ function emit(event, detail = {}) {
       if (typeof v === 'string') short[k] = v.slice(0, MAX_DETAIL_VALUE)
       else if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) short[k] = v
       else if (Array.isArray(v)) short[k] = v.map((x) => String(x).slice(0, MAX_DETAIL_VALUE)).slice(0, MAX_DETAIL_ITEMS)
-      else short[k] = String(v).slice(0, MAX_DETAIL_VALUE)
+      else if (typeof v === 'object') {
+        try { short[k] = JSON.stringify(v).slice(0, MAX_DETAIL_VALUE) } catch { short[k] = String(v).slice(0, MAX_DETAIL_VALUE) }
+      } else short[k] = String(v).slice(0, MAX_DETAIL_VALUE)
     }
   } catch { /* 序列化失败则丢弃详情 */ }
-  let line = JSON.stringify({ ts: new Date().toISOString(), event, detail: short })
-  // 单条字节上限：按 UTF-8 边界截断
+  const ts = new Date().toISOString()
+  let line = JSON.stringify({ ts, event, detail: short })
+  // 单条字节上限：超限时保留合法 JSONL（不直接切字符串破坏 JSON 结构）
   if (Buffer.byteLength(line, 'utf8') > MAX_EVENT_BYTES) {
-    let cut = 0
-    let bytes = 0
-    while (cut < line.length) {
-      const ch = line.charCodeAt(cut)
-      const b = ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4
-      if (bytes + b > MAX_EVENT_BYTES - 2) break
-      bytes += b
-      cut += 1
+    const trimmed = {}
+    for (const [k, v] of Object.entries(short)) {
+      trimmed[k] = typeof v === 'string' ? v.slice(0, 64) : (Array.isArray(v) ? v.slice(0, 4) : v)
     }
-    line = line.slice(0, cut) + '…'
+    trimmed._truncated = true
+    line = JSON.stringify({ ts, event, detail: trimmed })
+    if (Buffer.byteLength(line, 'utf8') > MAX_EVENT_BYTES) {
+      line = JSON.stringify({ ts, event, detail: { _truncated: true } })
+    }
   }
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true })

@@ -288,6 +288,7 @@ html.dshl-sidebar-measured #tabbar::after {
 }
 
 .bar-btn:hover { background: var(--ghost-hover); }
+.bar-btn:focus-visible, .win-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .bar-btn.on { background: var(--brand); color: #FFFFFF; }
 .bar-btn.on:hover { background: var(--brand-hover); }
 
@@ -478,6 +479,11 @@ html.dshl-sidebar-collapsed #btnActionsToggle {
 /* 点开后：给「⋯」补上右边距（已含 gap 4px×缩放的补偿），让 quick-actions 恰好从 边界+6px×缩放 开始 */
 html.dshl-sidebar-collapsed.dshl-actions-open #btnActionsToggle {
   margin-right: calc(var(--dshl-sidebar-width) / 2 - var(--dshl-sidebar-icon-size) / 2 + calc(2px * var(--dshl-ui-scale)));
+}
+/* 尚未测得有效侧栏宽度时（--dshl-sidebar-width=0px），禁止负 margin 把「⋯」推出视口外 */
+html.dshl-sidebar-collapsed:not(.dshl-sidebar-measured) #btnActionsToggle {
+  margin-left: 0;
+  margin-right: 0;
 }
 
 /* 加载/重启阶段（layoutReady=false，官方 AppFrame 还没挂）：整条顶栏用页面当前底色，不显示旧的侧栏切分/线。 */

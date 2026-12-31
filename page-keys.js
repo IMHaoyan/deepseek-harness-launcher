@@ -57,7 +57,7 @@ const ACTIONS = [
  */
 function routeKey(input, state) {
   const opts = state || {}
-  if (!input || input.type !== 'keyDown') return null
+  if (!input || input.type !== 'keyDown' || input.isComposing) return null
 
   const scope = opts.scope === SCOPE_SHELL ? SCOPE_SHELL : SCOPE_PAGE
   const key = String(input.key || '').toLowerCase()

@@ -26,8 +26,12 @@ const assets = join(root, 'assets')
 const uiSrc = join(root, 'ui-src')
 const wwwroot = join(root, 'wwwroot')
 
-// ---------- sharp 解析：DSH profile 优先（DSH 自带的 sharp），其次项目 node_modules ----------
+// ---------- sharp 解析：项目 node_modules 优先（确保构建立即复现），其次 DSH profile 兜底 ----------
 function loadSharp() {
+  try {
+    const r = createRequire(join(root, 'node_modules', 'index.js'))
+    if (r('sharp')) { console.log('sharp resolved from: project node_modules'); return r }
+  } catch { /* fallthrough */ }
   const bases = [join(homedir(), '.dsh', 'profiles', 'node_modules')]
   for (const base of bases) {
     try {
@@ -35,10 +39,6 @@ function loadSharp() {
       if (r('sharp')) { console.log('sharp resolved from:', base); return r }
     } catch { /* next */ }
   }
-  try {
-    const r = createRequire(join(root, 'node_modules', 'index.js'))
-    if (r('sharp')) { console.log('sharp resolved from: project node_modules'); return r }
-  } catch { /* fallthrough */ }
   console.error('sharp not found. Run: npm i -D sharp')
   process.exit(1)
 }

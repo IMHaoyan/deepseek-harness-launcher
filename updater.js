@@ -208,6 +208,8 @@ let sources = []
 let sourceIndex = 0
 let attemptedSources = new Set()
 let fallbackTimer = null
+let checkInFlight = false
+let activeCancelToken = null
 let readSourcePref = () => 'auto'
 let readMirror = () => ''
 let readLastSource = () => ''
@@ -441,10 +443,10 @@ function initUpdater(opts = {}) {
 
   autoUpdater.on('checking-for-update', () => setStatus('checking', { error: '', errorKind: '', errorHint: '' }))
   autoUpdater.on('update-available', (info) => {
-    noteSourceSucceeded() // 这个源确实返回了可用信息：下次自动检查优先用它
     // 兜底闸（与 applyChannel 那道一起）：更新源给的版本必须**真的比当前新**。
     // 不新就当作"已是最新"——界面文案与真实动作必须一致，降级绝不能披着"可更新到"的外衣。
     if (!isNewerVersion(info.version, state.current)) {
+      noteSourceSucceeded()
       log(`updater: 忽略不比当前新的版本 v${info.version}（当前 v${state.current}）`)
       setStatus('up-to-date', { latest: '', error: '', errorKind: '', errorHint: '' })
       return
@@ -462,6 +464,8 @@ function initUpdater(opts = {}) {
     setStatus('downloading', { percent: Math.round(p.percent) })
   })
   autoUpdater.on('update-downloaded', (info) => {
+    noteSourceSucceeded() // 完整下载成功才把该源记为 lastOk，避免仅 yml 可达但安装包下载失败的坏源被记住
+    activeCancelToken = null
     log(`updater: v${info.version} downloaded, will install on quit`)
     setStatus('downloaded', { latest: info.version, percent: 100, error: '', errorKind: '', errorHint: '' })
     if (onEvent) { try { onEvent('update.launcher', { status: 'downloaded', latest: info.version }) } catch { /* noop */ } }
@@ -474,6 +478,7 @@ function initUpdater(opts = {}) {
   autoUpdater.on('error', (err) => {
     if (installHandedOff) {
       installHandedOff = false
+      try { if (selfUpdatePath) fs.unlinkSync(selfUpdatePath) } catch { /* noop */ }
       setStatus('downloaded', { error: '安装程序启动失败：' + (err && err.message || String(err)), errorKind: 'install', errorHint: FAILURE_GUIDE })
     }
     log('updater error: ' + (err && err.message ? err.message : String(err)))
@@ -506,6 +511,7 @@ async function check() {
     setStatus('dev', { error: '' })
     return
   }
+  if (checkInFlight || fallbackTimer) return
   // 每次检查都从源链第一个开始（排序已考虑"上次成功的源"，所以不会反复卡在同一个源）
   if (!applySource(true)) {
     setStatus('error', {
@@ -518,10 +524,23 @@ async function check() {
   await runCheck()
 }
 
+function cancelActiveDownload() {
+  if (activeCancelToken && typeof activeCancelToken.cancel === 'function') {
+    try { activeCancelToken.cancel() } catch { /* noop */ }
+  }
+  activeCancelToken = null
+}
+
 /** 真正发起一次 electron-updater 检查；失败回退重试也走这里（不重建源链）。 */
 async function runCheck() {
+  checkInFlight = true
   try {
-    await autoUpdater.checkForUpdates()
+    const res = await autoUpdater.checkForUpdates()
+    if (res && res.cancellationToken) activeCancelToken = res.cancellationToken
+    // electron-updater 的 downloadPromise 失败会独立 reject，必须接住以免触发 UnhandledPromiseRejection
+    if (res && res.downloadPromise && typeof res.downloadPromise.catch === 'function') {
+      res.downloadPromise.catch(() => { /* 错误统一走 autoUpdater error 事件 */ })
+    }
   } catch (err) {
     log('updater check failed: ' + (err && err.message ? err.message : String(err)))
     // 已经切到下一个源：状态交给重试流程，别在这里提前写最终错误
@@ -529,6 +548,8 @@ async function runCheck() {
     let desc = describeUpdateError(err)
     desc = finalFailure(desc, state.channel, domesticAttempted(), attemptedSources.has('github'))
     setStatus('error', { error: desc.text, errorKind: desc.kind, errorHint: desc.hint })
+  } finally {
+    checkInFlight = false
   }
 }
 
@@ -547,6 +568,7 @@ function autoCheck() {
  *      重新检查会按新渠道再下一个（旧文件留在缓存目录，electron-updater 自己管）。
  */
 function onChannelChanged() {
+  cancelActiveDownload()
   const channel = applyChannel()
   log('updater: channel switched to ' + channel)
   // 无条件作废：latest 虽然只在 downloading/downloaded 时写过，但保留条件判断会让
@@ -567,6 +589,7 @@ function onChannelChanged() {
  *      「GitHub」时，不希望再安装一个经第三方搬运来的包）。重新检查会按新源再下一个。
  */
 function onSourceChanged() {
+  cancelActiveDownload()
   state.latest = ''
   state.percent = 0
   state.status = 'idle'
@@ -610,6 +633,7 @@ async function installPreparedUpdate() {
   setImmediate(() => {
     try { autoUpdater.quitAndInstall(false, true) } catch (err) {
       installHandedOff = false
+      try { if (selfUpdatePath) fs.unlinkSync(selfUpdatePath) } catch { /* noop */ }
       setStatus('downloaded', { error: '安装程序启动失败：' + (err && err.message || String(err)) })
     } finally {
       // 普通退出不能因安装器失败而留在“托盘已销毁、启动被禁止”的半退出状态。

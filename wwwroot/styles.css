@@ -362,8 +362,10 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   transition: border-color 120ms ease;
 }
 .text-input:hover { border-color: var(--border-mid); }
-.text-input:focus { border-color: var(--brand); }
+.text-input:focus { border-color: var(--brand); box-shadow: var(--focus-ring); }
 .text-input::placeholder { color: var(--text-caption); }
+
+.wizard-done-icon.failed { background: var(--warning-tint); color: var(--warning-text); }
 
 /* ---------- 新手安装向导（欢迎 / 极简进度 / 完成 / 失败） ---------- */
 
@@ -551,17 +553,17 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 .btn.quiet { color: var(--text-secondary); }
 .btn.quiet:hover { color: var(--text-primary); }
 
-/* 更新就绪：绿色按钮（设置页"更新到 vX"） */
+/* 更新就绪：绿色按钮（设置页"更新到 vX"；#15803D 满足 WCAG AA ≥ 5.0:1 对比度） */
 .btn.update-ready {
-  background: var(--success);
+  background: #15803D;
   color: #FFFFFF;
 }
-.btn.update-ready:hover { background: #12A045; }
-.btn.update-ready:active { background: #0E8A3B; }
+.btn.update-ready:hover { background: #166534; }
+.btn.update-ready:active { background: #14532D; }
 .btn.update-ready:disabled,
 .btn.update-ready:disabled:hover,
 .btn.update-ready:disabled:active {
-  background: var(--success);
+  background: #15803D;
   opacity: 0.5;
 }
 
@@ -617,6 +619,14 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   color: var(--text-primary);
 }
 .main-actions .actions-row .btn:hover { background: var(--ghost-hover); border-color: var(--border-strong); }
+/* 停止态 #btnToggle.primary 保持主按钮品牌蓝（避免被上方 (0,3,0) 规则压回透明底） */
+.main-actions .actions-row .btn.primary {
+  border-color: transparent;
+  background: var(--primary-fill);
+  color: var(--primary-fore);
+}
+.main-actions .actions-row .btn.primary:hover { background: var(--primary-hover); border-color: transparent; }
+.main-actions .actions-row .btn.primary:active { background: var(--primary-active); }
 
 /* 版本行（并入运行状态卡）：与其余行共用 .row 的 48px 行高/12px 间距，更新按钮同行、不换行 */
 .version-row .btn { flex: none; }
@@ -901,7 +911,20 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
   color: var(--text-primary);
 }
 
-#btnOpenLogsDir { margin-left: auto; }
+/* 端口编辑器内联输入样式 */
+.zoom-input {
+  width: 68px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--brand);
+  border-radius: var(--radius-xs, 4px);
+  background: var(--elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: center;
+  outline: none;
+}
 
 /* 小号按钮（设置行内的"测试通知"） */
 .btn.sm {
@@ -935,7 +958,7 @@ select, input[type="checkbox"], input[type="radio"], input[type="range"] {
 /* 主页面环境警示卡：暖色底 + 暖色描边，不刺眼但一眼能看见 */
 .env-warning {
   background: var(--warning-tint);
-  border-color: rgba(180, 83, 9, 0.24);
+  border: 1px solid rgba(180, 83, 9, 0.24);
   box-shadow: none;
 }
 

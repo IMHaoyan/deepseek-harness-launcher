@@ -19,7 +19,7 @@
 //   npm run release -- --notes-file <文件路径>        —— 从文件读取说明（中文/多行/特殊字符最稳，推荐）
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -100,7 +100,7 @@ if (notesFileArg >= 0) {
     console.error('--notes-file 需要一个文件路径')
     process.exit(1)
   }
-  const filePath = join(root, fileArg)
+  const filePath = resolve(root, fileArg)
   if (!existsSync(filePath)) {
     console.error('找不到说明文件：' + filePath)
     process.exit(1)
@@ -248,9 +248,11 @@ if (existing !== null) {
   process.exit(1)
 }
 
-// ---------- 2. 构建（内置 Node 发行包 + wwwroot 资源 + NSIS 安装包） ----------
-// 先跑单测与打包前校验（require 闭包 / wwwroot 同步 / extraResources 源目录），任一失败即中止，
-// 避免把降级包（缺内置 Node、缺面板产物）发出去。可用 DSHL_SKIP_PRECHECK=1 跳过。
+// ---------- 2. 构建（内置 Node 发行包 + wwwroot 资源 + 发布前校验 + NSIS 安装包） ----------
+// 先拉齐内置 Node/pnpm 发行包与 wwwroot 产物，再跑单测、打包前校验与运行期自检：
+// 确保校验覆盖的正是即将打进安装包的那份构建产物，而非上次残留的旧文件。
+run(process.execPath, ['tools/fetch-node-dist.mjs'])
+run(npm, ['run', 'build:assets'])
 if (process.env.DSHL_SKIP_PRECHECK === '1') {
   console.log('跳过发布前检查（DSHL_SKIP_PRECHECK=1）')
 } else {
@@ -272,8 +274,6 @@ if (process.env.DSHL_SKIP_PRECHECK === '1') {
     console.log('运行期自检通过')
   }
 }
-run(process.execPath, ['tools/fetch-node-dist.mjs'])
-run(npm, ['run', 'build:assets'])
 // electron-builder 的 yml 文件名取自 **publish 配置里的 channel**（默认 latest），不会自己看版本号：
 // 不显式传的话，alpha 版本也会写成 latest.yml —— 而 electron-updater 的 alpha 渠道只会去下 alpha.yml。
 // 所以这里按渠道显式传一次（`--publish never`，只是让它在本地按渠道名写出 yml，不触发上传）。

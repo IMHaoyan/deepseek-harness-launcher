@@ -250,6 +250,7 @@ body.console-surface {
   grid-template-areas:
     "head head"
     "status actions"
+    "dshupd dshupd"
     "crash crash"
     "envwarn envwarn"
     "portwarn portwarn"
@@ -262,6 +263,7 @@ body.console-surface {
 #statusCard { grid-area: status; }
 /* 主操作卡按内容高度收起：不再被状态卡拉伸出一大片上下空白 */
 #pageGeneral .main-actions { grid-area: actions; align-self: start; }
+#dshUpdateProgress { grid-area: dshupd; }
 #crashNote { grid-area: crash; }
 #envWarnCard { grid-area: envwarn; }
 #portWarnCard { grid-area: portwarn; }
@@ -315,6 +317,7 @@ body.console-surface {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  height: auto;
 }
 
 #pageLog > .page-header { flex: none; margin-bottom: 0; }
@@ -578,12 +581,13 @@ body.console-surface {
 
 /* ---------- 响应式：窗口仍是唯一窗口，窄宽时退化为图标栏/顶部导航 ---------- */
 
-@media (max-width: 1180px) {
+/* 1340px 以下退单列：1080p 100% / 4K 200% 默认窗（1296px）半栏宽 416px < 缩放行最小宽 428px，提前退单列彻底避免溢出 */
+@media (max-width: 1340px) {
   .recovery-row { flex-wrap: wrap; }
   .recovery-row-meta { white-space: normal; }
   #pageGeneral {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "head" "status" "actions" "crash" "envwarn" "portwarn" "groups";
+    grid-template-areas: "head" "status" "dshupd" "actions" "crash" "envwarn" "portwarn" "groups";
   }
   #consoleContent .settings-groups { grid-template-columns: minmax(0, 1fr); }
 }
@@ -602,7 +606,7 @@ body.console-surface {
   .console-status { justify-content: center; padding: 0; }
   #pageGeneral {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "head" "status" "actions" "crash" "envwarn" "portwarn" "groups";
+    grid-template-areas: "head" "status" "dshupd" "actions" "crash" "envwarn" "portwarn" "groups";
   }
   #consoleContent .settings-groups { grid-template-columns: minmax(0, 1fr); }
   #pageLog { display: flex; flex-direction: column; }

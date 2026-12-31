@@ -232,11 +232,11 @@ function buildCatalogHarness() {
 test('卡片目录：外置态只按当前 DSH 版本给目标与更新，内置后整张卡片不再出现', () => {
   const run = buildCatalogHarness()
   const sidechatOf = (cards) => cards.find((c) => c.id === 'sidechat')
-  // 未安装：给「安装」，官方推荐标签
+  // 未安装：给「安装」；官方实验包不挂「官方推荐」（fixture 故意保留 official: true 验证防御）
   let card = sidechatOf(run())
   assert.equal(card.installed, false)
   assert.equal(card.actions[0].action, 'install')
-  assert.deepEqual(card.tags.map((t) => [t.key, t.label]), [['official', '官方推荐']])
+  assert.deepEqual(card.tags, [], '官方实验包不挂官方推荐标签')
 
   // DSH 升到 0.3.0-rc.5，缓存还是旧目标 0.3.0-rc.4：绝不拿旧版本当目标
   card = sidechatOf(run({ raw: { installed: true, bundle: true, installedPackageVersion: '0.3.0-rc.4', version: '0.3.0-rc.4' }, dshVersion: '0.3.0-rc.5', cache: new Map([[SIDECHAT, { version: '0.3.0-rc.4' }]]) }))

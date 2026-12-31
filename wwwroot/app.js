@@ -4,16 +4,18 @@
 const $ = (id) => document.getElementById(id);
 
 let consoleToastTimer = null;
+let consoleToastHideTimer = null;
 function showConsoleToast(text) {
   const el = $('consoleToast');
   if (!el) return;
+  clearTimeout(consoleToastTimer);
+  clearTimeout(consoleToastHideTimer);
   el.textContent = text;
   el.classList.remove('hidden');
   requestAnimationFrame(() => el.classList.add('show'));
-  clearTimeout(consoleToastTimer);
   consoleToastTimer = setTimeout(() => {
     el.classList.remove('show');
-    setTimeout(() => el.classList.add('hidden'), 200);
+    consoleToastHideTimer = setTimeout(() => el.classList.add('hidden'), 200);
   }, 2600);
 }
 
@@ -109,7 +111,7 @@ function makeZoomWidget(id, min, max, cmdName, resetCmdName) {
   };
   valueEl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); valueEl.blur(); }
-    else if (e.key === 'Escape') { e.preventDefault(); editing = false; render(); valueEl.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); editing = false; render(); valueEl.blur(); }
   });
   valueEl.addEventListener('blur', () => {
     if (editing) finishEdit();
@@ -173,7 +175,7 @@ function initPortWidget() {
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
-      else if (e.key === 'Escape') finish();
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(); }
     });
     input.addEventListener('blur', commit);
   });
@@ -274,14 +276,26 @@ function updateConsoleChrome(state) {
     dot.classList.add('stopped');
     text.textContent = '服务已停止';
   }
+  const statusEl = dot.closest('.console-status');
+  if (statusEl) statusEl.title = text.textContent;
 }
 
 function showPage(name) {
   name = CONSOLE_PAGE_ALIASES[name] || name;
+  // 侧栏离开向导页时复位编辑态与向导定时，防止「预装插件选择」劫持后续的「新手向导」入口及定时器空转
+  if (name !== 'wizard') {
+    window._pluginSetupEditing = false;
+    window._wizardActive = false;
+    if (typeof stopWizardTimer === 'function') stopWizardTimer();
+    if (typeof stopPluginSetupTimer === 'function') stopPluginSetupTimer();
+  }
   window._consolePage = name; // 供「重新可见时校准」判定当前看的是哪一页
   const activeNav = CONSOLE_NAV_IDS[name] || '';
   document.querySelectorAll('#consoleNav .console-nav-item').forEach((el) => {
-    el.classList.toggle('active', el.id === activeNav);
+    const active = el.id === activeNav;
+    el.classList.toggle('active', active);
+    if (active) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
   });
   document.title = 'DSHL 控制台 · ' + (name === 'wizard' && window._pluginSetupEditing
     ? '预装插件选择' : (CONSOLE_PAGE_LABELS[name] || '通用'));
@@ -553,8 +567,11 @@ function render(state) {
           + `${notActive.length > 3 ? ' 等' : ''} → 可在「插件管理」页查看`);
       }
     }
+    const noteSig = notes.join('||');
+    window._crashNoteSig = noteSig;
+    const dismissedBySession = !!noteSig && window._crashNoteDismissedSig === noteSig;
     crashEl.classList.toggle('env-warning', alert || pluginDegraded); // 插件冲突也要用警示卡，而不是中性一行
-    crashEl.classList.toggle('hidden', notes.length === 0);
+    crashEl.classList.toggle('hidden', notes.length === 0 || dismissedBySession);
     if (notes.length) {
       const t = $('crashNoteText');
       if (t) {
@@ -671,7 +688,20 @@ function render(state) {
   renderLogCause(state);
   if ((window._logSource || 'launcher') === 'launcher') {
     const el = $('logFull');
-    if (el && el.textContent !== state.log) el.textContent = state.log || '暂无日志';
+    const rawLog = state.log || '';
+    if (el) {
+      if (window._logClearedBase !== undefined) {
+        if (rawLog && rawLog !== window._logClearedBase) {
+          const added = rawLog.startsWith(window._logClearedBase) ? rawLog.slice(window._logClearedBase.length).replace(/^\r?\n/, '') : rawLog;
+          if (added) {
+            window._logClearedBase = undefined;
+            el.textContent = added;
+          }
+        }
+      } else if (el.textContent !== (rawLog || '暂无日志')) {
+        el.textContent = rawLog || '暂无日志';
+      }
+    }
   }
 }
 
@@ -694,15 +724,15 @@ function envCardHtml(c) {
   const actions = c.actHtml
     ? `<div class="env-card-actions">${c.actHtml}</div>`
     : c.btnLabel
-      ? `<div class="env-card-actions"><button class="btn sm" data-env-item="${c.item}">${c.btnLabel}</button></div>`
+      ? `<div class="env-card-actions"><button class="btn sm" data-env-item="${esc(c.item)}">${esc(c.btnLabel)}</button></div>`
       : '';
   return `<div class="env-card">
     <div class="env-card-head">
-      <span class="env-badge env-badge-${c.badge}">${ENV_BADGE_ICON[c.badge] || '✕'}</span>
-      <span class="env-card-name">${c.name}</span>
-      <span class="env-card-version">${c.version || ''}</span>
+      <span class="env-badge env-badge-${esc(c.badge)}">${ENV_BADGE_ICON[c.badge] || '✕'}</span>
+      <span class="env-card-name">${esc(c.name)}</span>
+      <span class="env-card-version">${esc(c.version || '')}</span>
     </div>
-    <div class="env-card-detail">${c.detail || ''}</div>
+    <div class="env-card-detail">${c.detailHtml != null ? c.detailHtml : esc(c.detail || '')}</div>
     ${actions}
   </div>`;
 }
@@ -785,13 +815,9 @@ function renderEnvSummary(env) {
     if (row && btn && up) {
       const targetMajor = up.targetMajor || 26;
       $('nodeUpgradeVersion').textContent = `v${up.from}`;
-      $('nodeUpgradeHint').textContent = up.mode === 'msi'
-        ? `可升级到 Node.js ${targetMajor} LTS（需一次管理员授权）`
-        : `可升级到 Node.js ${targetMajor} LTS（免管理员授权）`;
+      $('nodeUpgradeHint').textContent = `可升级到 Node.js ${targetMajor} LTS（免管理员授权）`;
       btn.textContent = `升级到 ${targetMajor} LTS`;
-      btn.title = up.mode === 'msi'
-        ? '官方 MSI 安装：升级会先停止服务，并需要一次管理员授权；完成后自动恢复服务'
-        : '用户级安装：升级会先停止服务，免管理员授权；完成后自动恢复服务';
+      btn.title = '升级会先停止服务，安装 dshl 专用 Node.js 副本（免管理员授权，不改动系统现有 Node 与 PATH 顺序），完成后自动恢复服务';
     }
     // 显隐统一由"有没有升级事实 + 有没有待执行的 DSH 更新"决定（见 applyNodeUpgradeVisibility）
     applyNodeUpgradeVisibility();
@@ -816,30 +842,23 @@ function renderEnvSummary(env) {
       : n.path ? `配置的路径不可用：${n.path}` : '未检测到 Node.js';
     // 升级卡存在时 Node 卡不再给安装入口：真实动作会走官方 MSI major upgrade（需管理员授权），
     // 文案若仍是「安装 Node.js（用户级）」就与真实动作不符；升级统一由下面的「Node.js 升级」卡承担。
-    cards.push({ badge, name: 'Node.js', version, detail, item: 'node', btnLabel: n.status === 'ok' || env.nodeUpgrade ? '' : '安装 Node.js（用户级）' });
+    cards.push({ badge, name: 'Node.js', version, detail, item: 'node', btnLabel: n.status === 'ok' || env.nodeUpgrade ? '' : '安装 Node.js' });
   }
 
-  // Node.js 升级（旧版 dshl 装的 Node 22 → 24 LTS）：是否存在由主进程探测后放在 env.nodeUpgrade 里，
-  // 渲染层只消费事实、不做版本判断。仅当存在时出现；点击后由主进程按 mode（msi / user）执行升级。
+  // Node.js 升级（旧版 Node → 26 LTS）：是否存在由主进程探测后放在 env.nodeUpgrade 里，
+  // 渲染层只消费事实、不做版本判断。点击后统一免授权安装用户级副本，不改动系统现有 Node 与 PATH 顺序。
   if (env.nodeUpgrade) {
     const up = env.nodeUpgrade;
     const targetMajor = esc(up.targetMajor);
-    const msi = up.mode === 'msi';
-    // 文案按安装方式区分：MSI 走 Windows Installer major upgrade（一次管理员授权，全局包在 %APPDATA%\npm 不受影响）；
-    // 用户级 zip 直接替换目录（免授权，其他全局包不迁移、旧目录保留备份）。
-    const detail = msi
-      ? `当前是官方 MSI 安装的 Node.js（${esc(up.dir)}）。升级到 Node.js ${targetMajor} LTS 需一次管理员授权；`
-        + 'Windows Installer 会先移除旧版本再安装（major upgrade）；升级前自动停止服务、完成后自动恢复；'
-        + '全局包在 %APPDATA%\\npm，不受影响。'
-      : `当前是用户级 zip 安装（${esc(up.dir)}）。升级到 Node.js ${targetMajor} LTS 无需管理员授权；`
-        + '下载官方发行包替换该目录；升级前自动停止服务、完成后自动恢复；'
-        + '其他全局包不会被迁移，旧目录会保留备份。';
+    const detailHtml = `当前 Node.js 位于 ${esc(up.dir)}。升级到 Node.js ${targetMajor} LTS 无需管理员授权：`
+      + '为 dshl 安装一份用户级 Node.js 副本，不改动系统现有 Node 安装与 PATH 顺序；升级前自动停止服务、完成后自动恢复；'
+      + '全局包仍落在 %APPDATA%\\npm。';
     cards.push({
       badge: 'warn',
       name: 'Node.js 升级',
       version: `v${esc(up.from)}`,
-      detail,
-      actHtml: `<button class="btn sm" data-env-act="upgrade-node">升级到 Node.js ${targetMajor} LTS${msi ? '（需一次管理员授权）' : ''}</button>`,
+      detailHtml,
+      actHtml: `<button class="btn sm" data-env-act="upgrade-node">升级到 Node.js ${targetMajor} LTS（免管理员授权）</button>`,
     });
   }
 
@@ -875,7 +894,7 @@ function renderEnvSummary(env) {
   // 只在确实存在旧布局时出现（legacyNode 由主进程的环境探测给出），显示什么就代表能做什么。
   if (env.legacyNode && env.legacyNode.dir) {
     const others = Array.isArray(env.legacyNode.otherGlobals) ? env.legacyNode.otherGlobals : [];
-    const detail = `当前是 dshl 的用户级安装（${esc(env.legacyNode.dir)}），全局包跟随放在该目录内。`
+    const detailHtml = `当前是 dshl 的用户级安装（${esc(env.legacyNode.dir)}），全局包跟随放在该目录内。`
       + '迁移会安装官方 Node.js 安装包（与官网 .msi 一致，落位 Program Files 并注册进「应用和功能」），'
       + '把 DSH 装到全局根 %APPDATA%\\npm，然后只清理旧目录里 DSH 自己那份'
       + (others.length ? `；目录下另外 ${others.length} 个全局包不会被迁移、也不会被删除。` : '。');
@@ -883,15 +902,20 @@ function renderEnvSummary(env) {
       badge: 'warn',
       name: 'Node.js 安装方式',
       version: env.legacyNode.version ? `v${env.legacyNode.version}` : '',
-      detail,
+      detailHtml,
       actHtml: '<button class="btn sm" data-env-act="migrate-msi">迁移到官方安装（需一次管理员授权）</button>',
     });
   }
   $('envCards').innerHTML = cards.map(envCardHtml).join('');
 
   const missing = missingEnvItems(env);
+  const jobRunning = !!(window._envJob && window._envJob.status === 'running');
   const btn = $('btnEnvInstallAll');
-  btn.disabled = missing.length === 0;
+  btn.disabled = missing.length === 0 || jobRunning;
+  if (jobRunning) {
+    document.querySelectorAll('#envCards button[data-env-item], #envCards button[data-env-act]')
+      .forEach((b) => { b.disabled = true; });
+  }
   const missingLabels = missing.map((k) => ENV_MISSING_LABELS[k] || k);
   const coreMissing = missing.some((k) => k !== 'plugin');
   $('envInstallHint').textContent = missing.length === 0 ? '环境已就绪 ✓'
@@ -937,7 +961,7 @@ function renderEnvJob(job) {
   btn.disabled = running;
   // 迁移 / Node.js 升级入口（卡片由 renderEnvSummary 重建，可能不存在）：安装进行中一律禁用，
   // 避免并发第二个安装任务。用 querySelectorAll：两张卡片可能同时存在。
-  document.querySelectorAll('#envCards button[data-env-act="migrate-msi"], #envCards button[data-env-act="upgrade-node"]')
+  document.querySelectorAll('#envCards button[data-env-act="migrate-msi"], #envCards button[data-env-act="upgrade-node"], #envCards button[data-env-item]')
     .forEach((b) => { b.disabled = running; });
   // 首页状态卡上的升级按钮同样要进忙态（动作入口有两个，任务只有一个）
   const homeUpBtn = $('btnNodeUpgrade');
@@ -1200,6 +1224,13 @@ function showWizardStartFailure(reason) {
   stopWizardTimer();
   // 标记失败态：ensureWizardStart 排队的 rAF 与恢复等待态都要看它，失败时进度条不能再往 90% 走。
   if (wizardStartState) wizardStartState.failed = true;
+  const doneEl = $('wizardDone');
+  if (doneEl && typeof doneEl.querySelector === 'function') {
+    const icon = doneEl.querySelector('.wizard-done-icon');
+    const title = doneEl.querySelector('.wizard-title');
+    if (icon) { icon.textContent = '⚠'; icon.classList.add('failed'); }
+    if (title) title.textContent = '服务启动未完成';
+  }
   const sub = $('wizardStartSub');
   if (sub) sub.textContent = 'DeepSeek Harness 服务没有启动成功';
   const note = $('wizardStartNote');
@@ -1469,14 +1500,14 @@ function renderWizardJob(job) {
         // 内置包：免下载，直接进入安装（官方 MSI 是 msiexec 安装；zip 兜底是解压落位）
         $('wizardStageHint').textContent = '已使用安装包内置组件（免下载），正在安装…';
       } else {
-        // 回退在线下载：显示真实字节进度
-        const mb = Math.max(0, Math.min(34, Math.round(sp * 34)));
-        $('wizardStageHint').textContent = `正在下载：约 ${mb} / 34 MB`;
+        // 回退在线下载：按真实进度百分比显示
+        const pct = Math.max(0, Math.min(100, Math.round(sp * 100)));
+        $('wizardStageHint').textContent = pct > 0 ? `正在下载 Node.js 安装包（${pct}%）…` : '正在连接下载源…';
       }
     } else if (cs.id === 'node-ex') {
       $('wizardStageHint').textContent = '如系统弹出管理员授权提示（UAC），请点击「是」继续';
     } else if (cs.id === 'pnpm') {
-      $('wizardStageHint').textContent = '正在准备插件管理工具（pnpm），通常需要 15~60 秒';
+      $('wizardStageHint').textContent = '正在准备插件管理工具（pnpm），内置离线包通常几秒完成';
     } else if (cs.id === 'dsh-npm') {
       const estMin = Math.max(1, Math.round((job.estimateNpmMs || 60000) / 60000));
       $('wizardStageHint').textContent = `这一步要组装约 500 个小组件（本机通常约 ${estMin} 分钟）；进度条按预计时间平滑前进，请勿关闭`;
@@ -1564,7 +1595,14 @@ $('btnWizardSkip').addEventListener('click', async () => {
   stopWizardTimer();
   showPage('env');
 });
-$('btnWizardCancel').addEventListener('click', () => {
+$('btnWizardCancel').addEventListener('click', async () => {
+  const ok = await confirmDialog({
+    title: '取消当前安装？',
+    body: '取消会中止正在进行的环境安装并返回通用页；随时可以从「运行环境」页重新开始。',
+    confirmText: '确认取消',
+    danger: true,
+  });
+  if (!ok) return;
   void cmd('envCancel');
   window._wizardActive = false;
   stopWizardTimer();
@@ -1577,7 +1615,10 @@ $('btnWizardRetry').addEventListener('click', () => {
   if (items.length) void cmd('envInstall', { items });
   else showWizardScreen('welcome');
 });
-$('btnWizardCopyDiag').addEventListener('click', () => void cmd('envCopyDiagnostics'));
+$('btnWizardCopyDiag').addEventListener('click', async () => {
+  await cmd('envCopyDiagnostics');
+  showConsoleToast('✓ 诊断信息已复制到剪贴板');
+});
 $('btnWizardFailEnv').addEventListener('click', () => {
   window._wizardActive = false;
   stopWizardTimer();
@@ -1618,9 +1659,12 @@ function refreshEnvLog() {
 
 // ---------- 轻量确认框（危险操作统一入口） ----------
 // 不用 window.confirm：沙箱渲染进程里它可能被忽略。Esc=取消，默认焦点在「取消」。
+// 串行队列防并发重入：后台广播弹窗（如 pluginGateNotice）绝不能覆盖用户正打开的危险确认框。
+let confirmDialogTail = Promise.resolve();
 function confirmDialog(opts) {
   const o = opts || {};
-  return new Promise((resolve) => {
+  const run = () => new Promise((resolve) => {
+    const prevFocus = document.activeElement;
     const overlay = $('confirmOverlay');
     const okBtn = $('btnConfirmOk');
     const cancelBtn = $('btnConfirmCancel');
@@ -1638,19 +1682,23 @@ function confirmDialog(opts) {
       cancelBtn.removeEventListener('click', onCancel);
       overlay.removeEventListener('mousedown', onBackdrop);
       window.removeEventListener('keydown', onKey, true);
+      try { if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) prevFocus.focus(); } catch { /* noop */ }
       resolve(v);
     };
     const onOk = () => finish(true);
     const onCancel = () => finish(false);
-    const onBackdrop = (e) => { if (e.target === overlay) finish(false) };
-    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); finish(false) } };
+    const onBackdrop = (e) => { if (e.target === overlay) finish(false); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); finish(false); } };
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
     overlay.addEventListener('mousedown', onBackdrop);
     window.addEventListener('keydown', onKey, true);
     overlay.classList.remove('hidden');
-    try { cancelBtn.focus() } catch { /* noop */ } // 默认焦点在取消：危险操作不能一键误触
+    try { cancelBtn.focus(); } catch { /* noop */ } // 默认焦点在取消：危险操作不能一键误触
   });
+  const next = confirmDialogTail.then(run, run);
+  confirmDialogTail = next.then(() => {}, () => {});
+  return next;
 }
 
 // ---------- 通知分类开关（设置页 · 提醒内容） ----------
@@ -1669,6 +1717,8 @@ const DESKTOP_SHELL_REASON_TEXT = {
   'signin-not-loaded': '服务重启后生效',
   'signin-install-failed': '登录辅助安装失败，按网页模式运行',
   'service-identity-unknown': '正在确认服务状态…',
+  'profile-busy': '插件正在变更，完成后重启生效',
+  'start-failed': '服务启动失败，待恢复后生效',
 };
 
 function renderDesktopShell(info) {
@@ -1720,6 +1770,7 @@ function renderNotifyCategories(cats) {
 const RECOVERY_REASON_LABELS = {
   'page-loaded': '页面加载成功',
   'survived-120s': '稳定运行 2 分钟',
+  'pre-write': '变更前自动备份',
   'recovery-drill': '自检演练',
   selftest: '自检',
   'selftest-2': '自检',
@@ -2104,13 +2155,21 @@ function renderRecovery(state) {
   const busy = phase === 'starting' || phase === 'stopping' || phase === 'restarting' || !!(state && state.settling) || pluginBusy;
   const sState = $('recoveryServiceState');
   if (sState) {
-    sState.textContent = state && state.running ? '运行中（PID ' + (state.pid || '-') + '）'
-      : phase === 'starting' ? '正在启动…'
-        : phase === 'stopping' ? '正在停止…'
-          : pluginBusy ? '正在安装插件（暂缓启动）' : '已停止';
+    sState.textContent = phase === 'stopping' ? '正在停止…'
+      : phase === 'restarting' ? '正在重启…'
+        : phase === 'starting' ? '正在启动…'
+          : (state && state.settling) ? '正在确认服务状态…'
+            : (state && state.running) ? '运行中（PID ' + (state.pid || '-') + '）'
+              : pluginBusy ? '正在安装插件（暂缓启动）'
+                : (state && state.blocked) ? '端口被占用' : '已停止';
   }
   const dot = $('diagServiceDot');
-  if (dot) dot.className = 'dot' + (state && state.running ? ' running' : (pluginBusy ? ' busy' : ' stopped'));
+  if (dot) {
+    const dotCls = (phase === 'stopping' || phase === 'starting' || phase === 'restarting' || (state && state.settling) || pluginBusy)
+      ? ' busy'
+      : (state && state.running ? ' running' : ' stopped');
+    dot.className = 'dot' + dotCls;
+  }
   const bStart = $('btnRecoveryStart');
   const bStop = $('btnRecoveryStop');
   const bRestart = $('btnRecoveryRestart');
@@ -2280,7 +2339,10 @@ $('btnToggle').addEventListener('click', async () => {
   const wasServing = !!window._running; // 运行中点击 = 重启；未运行 = 启动（主进程同一入口，语义一致）
   btn.disabled = true;
   const r = await cmd('restartDsh');
-  btn.disabled = false;
+  const st = window._lastState;
+  const ph = (st && st.phase) || '';
+  const stillBusy = ph === 'starting' || ph === 'stopping' || ph === 'restarting' || !!(st && st.settling) || (!window._running && !!window._pluginOpBusy);
+  btn.disabled = stillBusy;
   if (r && r.ok) return;
   const reason = (r && r.reason) || 'start-failed';
   if (reason === 'env-not-ready') {
@@ -2297,8 +2359,9 @@ $('btnToggle').addEventListener('click', async () => {
     showToggleHint(wasServing ? '重启失败，服务已停止：请查看日志后重试' : '服务启动失败：请查看日志（详细原因已写入 dshl.log）', 'error');
   }
 });
-// 崩溃提示卡「知道了」：主进程记账后立即隐藏（同一次崩溃不再重复提示）
+// 崩溃/异常提示卡「知道了」：主进程记账崩溃项 + 会话级记住当前提示签名，确保非崩溃类提醒也能正常收起
 $('btnCrashNoteClose').addEventListener('click', async () => {
+  if (window._crashNoteSig) window._crashNoteDismissedSig = window._crashNoteSig;
   await cmd('ackCrashNotice');
   const el = $('crashNote');
   if (el) el.classList.add('hidden');
@@ -2357,11 +2420,16 @@ function renderLogCause(state) {
   row.classList.toggle('hidden', !text);
 }
 
+let logSourceSeq = 0;
 async function loadLogSource(source) {
+  const seq = ++logSourceSeq;
   const key = LOG_SOURCE_HINT[source] ? source : 'launcher';
   window._logSource = key;
+  window._logClearedBase = undefined;
   document.querySelectorAll('#logSources [data-log-source]').forEach((el) => {
-    el.classList.toggle('checked', el.dataset.logSource === key);
+    const active = el.dataset.logSource === key;
+    el.classList.toggle('checked', active);
+    el.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
   const hint = $('logHint');
   if (hint) hint.textContent = LOG_SOURCE_HINT[key];
@@ -2372,6 +2440,7 @@ async function loadLogSource(source) {
     return;
   }
   const r = await cmd('logRead', { source: key });
+  if (seq !== logSourceSeq || window._logSource !== key) return; // 防止慢返回的旧日志源覆盖当前选中的源
   if (!r || !r.ok) {
     el.textContent = '读取失败：' + ((r && r.error) || '未知原因');
     return;
@@ -2387,6 +2456,9 @@ $('logSources').addEventListener('click', (e) => {
 $('btnLogCauseJump').addEventListener('click', () => { void loadLogSource('server-err'); });
 
 $('btnLogClear').addEventListener('click', () => {
+  if ((window._logSource || 'launcher') === 'launcher') {
+    window._logClearedBase = (window._lastState && window._lastState.log) || '';
+  }
   $('logFull').textContent = '（已清空显示，新日志会继续追加）';
 });
 $('btnAuto').addEventListener('click', () => cmd('toggleAutostart'));
@@ -2419,9 +2491,19 @@ $('btnEnvOpen').addEventListener('click', () => showPage('env'));
 $('btnPortSwitch').addEventListener('click', () => {
   if (window._suggestedPort) cmd('portSwitchStart', { port: window._suggestedPort });
 });
-$('btnPortOpenSettings').addEventListener('click', () => showPage('settings'));
+$('btnPortOpenSettings').addEventListener('click', () => {
+  if (window._consolePage !== 'general') showPage('general');
+  const btn = $('btnPort');
+  if (btn) {
+    try { btn.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { /* noop */ }
+    try { btn.focus(); } catch { /* noop */ }
+  }
+});
 $('btnEnvRecheck').addEventListener('click', () => { void cmd('envDetect'); });
-$('btnEnvCopyDiag').addEventListener('click', () => { void cmd('envCopyDiagnostics'); });
+$('btnEnvCopyDiag').addEventListener('click', async () => {
+  await cmd('envCopyDiagnostics');
+  showConsoleToast('✓ 诊断信息已复制到剪贴板');
+});
 $('btnEnvInstallAll').addEventListener('click', () => {
   const items = missingEnvItems(window._envSummary);
   if (items.length) void cmd('envInstall', { items });
@@ -2596,7 +2678,7 @@ async function startDshUpdateSmart() {
       body: `更新到 v${pre.latest || '新版本'} 需要 Node.js ${major} LTS`
         + (pre.engines ? `（目标版本要求 ${pre.engines}）` : '')
         + `，本机是 v${pre.nodeVersion || '未知'}。\n\n`
-        + '将先升级 Node.js' + (pre.upgradeMode === 'msi' ? '（需要一次管理员授权）' : '')
+        + '将先升级 Node.js（免管理员授权，不改动系统现有 Node 与 PATH 顺序）'
         + '，完成后自动继续更新 DSH。DSH 更新会重启服务，进行中的对话会中断；'
         + '若 Node 升级失败，当前 DSH 不会被改动。',
       confirmText: '开始升级并更新',
@@ -2631,7 +2713,7 @@ async function startDshUpdateWithNode() {
   const ok = await confirmDialog({
     title: `先升级 Node.js 到 ${major} LTS，再更新 DSH？`,
     body: `更新到 v${u.latest || '新版本'} 需要 Node.js ${major} LTS，本机是 v${from}。\n\n`
-      + '将先升级 Node.js（需要一次管理员授权），完成后自动继续更新 DSH。'
+      + '将先升级 Node.js（免管理员授权，不改动系统现有 Node 与 PATH 顺序），完成后自动继续更新 DSH。'
       + 'DSH 更新会重启服务，进行中的对话会中断；若 Node 升级失败，当前 DSH 不会被改动。',
     confirmText: '开始升级并更新',
     danger: true,
@@ -2704,7 +2786,7 @@ function renderDshUpdate(u) {
         if (u.nodeUpgradeAvailable) {
           btn.textContent = '升级 Node 并更新';
           btn.title = (u.error || '新版本要求更高版本的 Node.js')
-            + `（点此先升级 Node.js ${nodeTargetMajor()} LTS（一次管理员授权），成功后自动更新 DSH；当前版本不受影响）`;
+            + `（点此先升级 Node.js ${nodeTargetMajor()} LTS（免管理员授权），成功后自动更新 DSH；当前版本不受影响）`;
         } else {
           btn.textContent = '重试';
           btn.title = (u.error || '新版本要求更高版本的 Node.js')
@@ -2836,7 +2918,7 @@ function renderDshUpdateProgress(u) {
       const btn = document.createElement('button');
       btn.className = 'btn sm primary';
       btn.textContent = '升级 Node 并更新 DSH';
-      btn.title = `先升级 Node.js ${nodeTargetMajor()} LTS（一次管理员授权），成功后自动继续更新 DSH`;
+      btn.title = `先升级 Node.js ${nodeTargetMajor()} LTS（免管理员授权），成功后自动继续更新 DSH`;
       btn.addEventListener('click', () => { void startDshUpdateWithNode(); });
       actions.appendChild(btn);
       box.appendChild(actions);
@@ -2850,11 +2932,13 @@ function renderDshUpdateProgress(u) {
 $('btnDshUpdateNow').addEventListener('click', () => {
   const u = window._dshUpdate;
   if (!u) { void cmd('dshCheckNow'); return; }
-  // 源码形态：打开源码目录手动更新；Node 被拦：一次确认后串行升级 Node 再更新；
-  // 失败重试：源码=重新检查，其余=重试更新；正常更新：预检后必要时串行带上 Node。
-  if (u.kind === 'source') void cmd('openDshDir');
-  else if (u.status === 'error' && u.nodeBlocked && u.nodeUpgradeAvailable) void startDshUpdateWithNode();
-  else if (u.status === 'error') void cmd('dshUpdateNow');
+  // 失败重试：源码或无目标版本（检查失败）→ 重新检查；Node 被拦 → 串行升级 Node 再更新；其余 → 重试更新；
+  // 可用态：源码 → 打开源码目录手动更新；其余 → 预检后必要时串行带上 Node。
+  if (u.status === 'error' && u.nodeBlocked && u.nodeUpgradeAvailable) void startDshUpdateWithNode();
+  else if (u.status === 'error') {
+    if (u.kind === 'source' || !u.latest) void cmd('dshCheckNow');
+    else void cmd('dshUpdateNow');
+  } else if (u.kind === 'source') void cmd('openDshDir');
   else if (u.status === 'available') void startDshUpdateSmart();
   else void cmd('dshCheckNow');
 });
@@ -3308,15 +3392,20 @@ function renderInstallAll(info, list) {
  * 只显示能归类的故障；「知道了」按这条故障的生成时刻记，同一批不再打扰。
  */
 function renderPluginEnvIssue(info, note) {
-  window._pluginEnvNote = note || '';
-  window._pluginEnvIssue = info && info.kind ? info : null;
-  renderPlugins(window._plugins || [], true); // 概览行后缀跟随（低噪）
+  const nextNote = note || '';
+  const nextIssue = info && info.kind ? info : null;
+  const noteChanged = window._pluginEnvNote !== nextNote;
+  window._pluginEnvNote = nextNote;
+  window._pluginEnvIssue = nextIssue;
+  // 仅当概览行备注文本变化时才触发插件列表重绘，避免每次广播强制重建全部卡片导致焦点/点击丢失
+  if (noteChanged) renderPlugins(window._plugins || [], true);
   const bar = $('pluginEnvBar');
   if (!bar) return;
   const issue = window._pluginEnvIssue;
   const dismissed = !!issue && window._pluginEnvDismissedAt === issue.at;
   bar.classList.toggle('hidden', !issue || dismissed);
   if (!issue || dismissed) return;
+  const busy = pluginOpBusyNow();
   const title = $('pluginEnvTitle');
   if (title) title.textContent = issue.title || '插件安装被环境拦下了';
   const detail = $('pluginEnvDetail');
@@ -3339,6 +3428,7 @@ function renderPluginEnvIssue(info, note) {
     const n = Number(issue.retryCount) || 0;
     // 构建脚本审批不能用普通「重试」：没批准之前 pnpm 会再拒一次，按钮只会让用户白等。
     retry.classList.toggle('hidden', n === 0 || issue.kind === 'build-approval');
+    retry.disabled = busy;
     retry.textContent = n > 1 ? '重试这 ' + n + ' 个插件' : '重试失败的插件';
   }
   // 版本门禁失败：普通"重试"不会变好（DSH 还会照样拒），所以给的是「授权并重试」——
@@ -3351,6 +3441,7 @@ function renderPluginEnvIssue(info, note) {
     // 否则提示条可能在只剩 builds 字段时给出一个错误语义的按钮。
     const isBuildApproval = issue.kind === 'build-approval' && builds.length > 0;
     grant.classList.toggle('hidden', items.length === 0 && !isBuildApproval);
+    grant.disabled = busy;
     if (isBuildApproval) {
       grant.textContent = builds.length > 1 ? '允许这 ' + builds.length + ' 个构建脚本并重试' : '允许构建并重试';
       grant.title = '会先停服务，允许 pnpm 执行这些依赖的安装脚本，然后补装失败的插件并重启服务：\n'
@@ -3476,6 +3567,7 @@ function setPluginFilter(filter) {
 // 耗时与说明页同口径（loading.js 的 plugin 档：约 10~60 秒），所以进度与结果都必须显式说出来。
 const PLUGIN_ACTION_VERB = {
   install: '安装', uninstall: '卸载', reinstall: '重新安装', update: '更新',
+  'grant-install': '授权并安装', 'grant-update': '授权并更新',
   enable: '启用', disable: '关闭', switch: '切换',
 };
 function pluginDisplayName(id) {
@@ -3563,7 +3655,8 @@ $('pluginCards').addEventListener('change', async (e) => {
     return;
   }
   input.disabled = true;
-  const r = await cmd('pluginAction', { id, action });
+  // 统一传 defer:true：无论受管插件还是 Profile 中的其他插件，拨动开关都不无确认直接停服中断会话
+  const r = await cmd('pluginAction', { id, action, defer: true });
   if (r && r.ok) {
     const verb = turnOn ? '已开启' : '已关闭';
     showConsoleToast(r.restartPending ? `插件${verb}；点顶部「立即重启」后生效` : `插件${verb}`);
@@ -3571,10 +3664,12 @@ $('pluginCards').addEventListener('change', async (e) => {
   const fresh = await cmd('pluginsGetState');
   if (fresh) renderPlugins(fresh, true);
   if (!r || !r.ok) {
-    input.checked = !turnOn;
-    input.disabled = false;
     const msg = (r && r.error) || '操作失败，请查看日志';
-    const card = input.closest('.plugin-card');
+    // 重绘后原 input 已游离，重新查询新渲染的同 id 卡片来展示错误反馈并复原开关态
+    const liveInput = $('pluginCards').querySelector(`input[data-plugin-action][data-plugin-id="${CSS.escape ? CSS.escape(id) : id}"]`) || input;
+    liveInput.checked = !turnOn;
+    liveInput.disabled = false;
+    const card = liveInput.closest('.plugin-card');
     const feedback = card && card.querySelector('.plugin-feedback');
     if (feedback) {
       feedback.textContent = '✕ ' + msg;
@@ -3644,9 +3739,9 @@ $('btnPluginsUpdate').addEventListener('click', async () => {
   btn.textContent = '启动中…';
   const r = await cmd('pluginsUpdateAll');
   if (!r || !r.ok) {
-    btn.textContent = (r && r.error) || '启动失败';
+    showConsoleToast('✕ 一键更新启动失败：' + ((r && r.error) || '无响应，请查看日志'));
+    btn.textContent = '一键更新';
     btn.disabled = false;
-    setTimeout(() => { btn.textContent = '一键更新'; }, 2500);
   }
 });
 
@@ -3675,7 +3770,9 @@ $('envCards').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-env-item]');
   if (!btn) return;
   const item = btn.getAttribute('data-env-item');
-  const items = item === 'dsh' ? ['dsh'] : item === 'node' ? ['node'] : ['plugin'];
+  const itemMap = { dsh: ['dsh'], node: ['node'], pnpm: ['pnpm'], plugin: ['plugin'] };
+  const items = itemMap[item];
+  if (!items) return;
   void cmd('envInstall', { items });
 });
 
@@ -3708,6 +3805,8 @@ $('btnFeedbackCopy').addEventListener('click', async () => {
   }
 });
 $('btnFeedbackSend').addEventListener('click', async () => {
+  const btn = $('btnFeedbackSend');
+  if (btn.disabled) return;
   const text = $('feedbackText').value.trim();
   if (!text) { showFeedbackStatus('请先填写问题描述', 'error'); return; }
   if (!feedbackContact()) {
@@ -3715,23 +3814,30 @@ $('btnFeedbackSend').addEventListener('click', async () => {
     $('feedbackContact').focus();
     return;
   }
+  btn.disabled = true;
   showFeedbackStatus('正在提交…');
-  const r = await cmd('feedbackSend', { text, contact: feedbackContact(), includeLogs: $('feedbackLogs').checked });
-  if (!r) { showFeedbackStatus('提交失败：无响应', 'error'); return; }
-  if (r.ok) {
-    const extra = r.chunks > 1 ? `（日志较长，已分 ${r.chunks} 条发送）` : '';
-    showFeedbackStatus(`已发送到飞书反馈群${extra}，作者会即时收到，感谢反馈！`, 'ok');
-    return;
+  try {
+    const r = await cmd('feedbackSend', { text, contact: feedbackContact(), includeLogs: $('feedbackLogs').checked });
+    if (!r) { showFeedbackStatus('提交失败：无响应', 'error'); return; }
+    if (r.ok) {
+      const extra = r.chunks > 1 ? `（日志较长，已分 ${r.chunks} 条发送）` : '';
+      showFeedbackStatus(`已发送到飞书反馈群${extra}，作者会即时收到，感谢反馈！`, 'ok');
+      $('feedbackText').value = '';
+      return;
+    }
+    if (r.needWebhook) {
+      showFeedbackStatus('未配置反馈通道：请用"复制全部"手动提交，或联系作者', 'error');
+      return;
+    }
+    showFeedbackStatus(r.error || '提交失败', 'error');
+  } finally {
+    btn.disabled = false;
   }
-  if (r.needWebhook) {
-    showFeedbackStatus('未配置反馈通道：请用"复制全部"手动提交，或联系作者', 'error');
-    return;
-  }
-  showFeedbackStatus(r.error || '提交失败', 'error');
 });
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!$('confirmOverlay').classList.contains('hidden')) return; // 确认框的捕获监听器优先处理
+  if (window._nodeGateActive) return; // 强制迁移闸门开启期间不允许按 Esc 绕过关闭控制台
   void cmd('consoleClose');
 });
 
@@ -3781,7 +3887,15 @@ function renderNodeGate(gate) {
   const needed = !!(gate && gate.needed);
   window._nodeGateActive = needed;
   overlay.classList.toggle('hidden', !needed);
-  if (!needed) return;
+  if (!needed) {
+    const btn = $('btnNodeGateUpgrade');
+    const hint = $('nodeGateHint');
+    const box = $('nodeGateProgress');
+    if (btn) btn.disabled = false;
+    if (hint) hint.textContent = '';
+    if (box) { box.classList.add('hidden'); box.textContent = ''; }
+    return;
+  }
   const target = gate.targetMajor || 26;
   const version = (window._lastState && window._lastState.version) || '';
   $('nodeGateTitle').textContent = '本版本要求先升级 Node.js ' + target + ' LTS';
@@ -3821,7 +3935,7 @@ async function recheckNodeGateAfterDone() {
     if (seq !== nodeGateRecheckSeq || !window._nodeGateActive) return;
     const st = await cmd('getState');
     if (seq !== nodeGateRecheckSeq || !window._nodeGateActive) return;
-    if (st && st.nodeGate && st.nodeGate.needed === false) return;
+    if (st && st.nodeGate && st.nodeGate.needed === false) { render(st); return; }
     if (i < 14) continue;
     const btn = $('btnNodeGateUpgrade');
     const hint = $('nodeGateHint');

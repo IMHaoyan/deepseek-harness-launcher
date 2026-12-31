@@ -28,6 +28,7 @@ function createUpdateWindow(opts) {
 
   let win = null
   let loaded = false
+  let readyToShow = false
   let pending = [] // 页面加载完成前收到的推送先攒着（否则首帧状态会丢）
   let disposed = false
 
@@ -63,6 +64,7 @@ function createUpdateWindow(opts) {
 
     win.once('ready-to-show', () => {
       if (!alive()) return
+      readyToShow = true
       try { win.show(); win.focus() } catch { /* noop */ }
       flush()
     })
@@ -70,6 +72,7 @@ function createUpdateWindow(opts) {
     win.on('closed', () => {
       win = null
       loaded = false
+      readyToShow = false
       pending = []
       if (onClosed) { try { onClosed() } catch { /* noop */ } }
     })
@@ -116,10 +119,14 @@ function createUpdateWindow(opts) {
 
   function show() {
     if (disposed) return null
+    const existed = alive()
     const w = ensure()
     if (!w) return null
     if (w.isMinimized()) { try { w.restore() } catch { /* noop */ } }
-    try { w.show(); w.focus() } catch { /* noop */ }
+    // 新建窗口由 ready-to-show 负责首次显示（避免白屏闪帧）；已就绪窗口再次调用 show() 时直接前置聚焦。
+    if (existed && readyToShow) {
+      try { w.show(); w.focus() } catch { /* noop */ }
+    }
     return w
   }
 

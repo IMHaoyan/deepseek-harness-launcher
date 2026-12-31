@@ -18,6 +18,9 @@ const MAX_VERSIONS = 30
 // 动作进行中时抑制状态回跳（下载进度推送会让状态在 downloading 间抖动）
 const busy = { launcher: false, dsh: false }
 const released = { launcher: false }
+let lastLauncherState = null
+let lastDshState = null
+let hasLivePush = false
 
 /** 更新窗口的所有命令都走独立通道 update:cmd；主进程只放行该窗口需要的一组动作。 */
 async function cmd(name, value) {
@@ -91,12 +94,13 @@ function renderVersion(el, current, latest, pending) {
 
 function renderLauncher(state) {
   const s = state || {}
+  lastLauncherState = s
   const status = s.status || 'idle'
-  if (busy.launcher && status !== 'downloading' && status !== 'downloaded' && s.error) busy.launcher = false
+  if (busy.launcher && ((status !== 'downloading' && status !== 'downloaded') || s.error)) busy.launcher = false
   if (status === 'downloaded' && s.latest) released.launcher = true
   if (busy.launcher && status === 'downloading') released.launcher = false
 
-  renderVersion($('updLauncherVersion'), s.current, released.launcher ? s.latest : '', status === 'downloading')
+  renderVersion($('updLauncherVersion'), s.current, (released.launcher || status === 'downloading') ? s.latest : '', status === 'downloading')
 
   const box = $('updLauncherActions')
   box.textContent = ''
@@ -104,7 +108,7 @@ function renderLauncher(state) {
   if (busy.launcher) {
     const note = document.createElement('span')
     note.className = 'upd-note'
-    note.textContent = status === 'downloading' ? `下载中 ${s.percent || 0}%…` : '处理中…'
+    note.textContent = status === 'downloading' ? `下载中 ${s.percent || 0}%…` : '正在安装…'
     box.appendChild(note)
     return
   }
@@ -115,10 +119,14 @@ function renderLauncher(state) {
     btn.textContent = s.error ? `重试更新到 v${s.latest}` : `更新到 v${s.latest}`
     btn.addEventListener('click', async () => {
       released.launcher = false
-      busy.launcher = false
+      busy.launcher = true
       btn.disabled = true
       btn.textContent = '正在安装…'
-      await cmd('updaterInstall')
+      const res = await cmd('updaterInstall')
+      if (res && res.ok === false) {
+        busy.launcher = false
+        renderLauncher(lastLauncherState)
+      }
     })
     box.appendChild(btn)
     if (s.error) {
@@ -173,7 +181,7 @@ async function startDshUpdateSmart() {
       + `更新到 v${pre.latest || '新版本'} 需要 Node.js ${major} LTS`
       + (pre.engines ? `（目标版本要求 ${pre.engines}）` : '')
       + `，本机是 v${pre.nodeVersion || '未知'}。\n\n`
-      + `将先升级 Node.js${pre.upgradeMode === 'msi' ? '（需要一次管理员授权）' : ''}，完成后自动继续更新 DSH。`
+      + `将先升级 Node.js${pre.upgradeMode === 'msi' ? '（需要一次管理员授权）' : '（免管理员授权）'}，完成后自动继续更新 DSH。`
       + 'DSH 更新会重启服务，进行中的对话会中断；若 Node 升级失败，当前 DSH 不会被改动。')
     if (!ok) return false
     const r = await cmd('dshUpdateWithNode')
@@ -191,6 +199,7 @@ async function startDshUpdateSmart() {
 
 function renderDsh(state) {
   const s = state || {}
+  lastDshState = s
   const status = s.status || 'idle'
   // 进度块独立于版本行的按钮分支：renderDsh 在 updating 分支会提前 return，
   // 所以必须在入口先画，否则"更新中"永远看不到步骤与已用时间。
@@ -227,6 +236,15 @@ function renderDsh(state) {
     return
   }
 
+  if (status === 'available' && s.latest && s.kind === 'source') {
+    const note = document.createElement('span')
+    note.className = 'upd-note'
+    note.textContent = '源码安装，需手动更新'
+    note.title = '当前 DSH 以源码形态运行，请到源码仓库拉取代码并构建更新'
+    box.appendChild(note)
+    return
+  }
+
   if (status === 'available' && s.latest) {
     const btn = document.createElement('button')
     btn.className = 'upd-btn primary'
@@ -238,8 +256,7 @@ function renderDsh(state) {
       const started = await startDshUpdateSmart()
       if (started === false) {
         busy.dsh = false
-        btn.disabled = false
-        btn.textContent = `更新到 v${s.latest}`
+        renderDsh(lastDshState)
       }
     })
     box.appendChild(btn)
@@ -328,7 +345,7 @@ function renderDshProgress(s) {
       const btn = document.createElement('button')
       btn.className = 'upd-btn primary'
       btn.textContent = '升级 Node 并更新 DSH'
-      btn.title = '先升级 Node.js（可能需要一次管理员授权），成功后自动继续更新 DSH'
+      btn.title = '先升级 Node.js（免管理员授权），成功后自动继续更新 DSH'
       btn.addEventListener('click', async () => {
         btn.disabled = true
         btn.textContent = '正在开始…'
@@ -351,8 +368,10 @@ function renderDshProgress(s) {
 /** 两者都有更新时的顺序建议：先更启动器（内含更稳的 DSH 更新链路），再更 DSH。 */
 function renderOrderHint(state) {
   const el = $('updOrderHint')
-  const launcherPending = !!(state && state.launcher && state.launcher.latest)
-  const dshPending = !!(state && state.dsh && state.dsh.latest)
+  const lu = state && state.launcher
+  const du = state && state.dsh
+  const launcherPending = !!(lu && lu.latest && (lu.status === 'downloading' || lu.status === 'downloaded'))
+  const dshPending = !!(du && du.latest && du.status === 'available' && du.targetBroken !== true && du.kind !== 'source')
   if (!launcherPending || !dshPending) {
     el.classList.add('hidden')
     el.textContent = ''
@@ -515,14 +534,17 @@ function renderReleases(releases) {
 }
 
 let changelogLoaded = false
+let changelogSeq = 0
 
 async function loadChangelog(force) {
   if (changelogLoaded && !force) return
+  const seq = ++changelogSeq
   const status = $('updChangelogStatus')
   status.textContent = '加载中…'
   status.title = '' // 上一次的失败理由不能留在 tooltip 上冒充这一次的
   try {
     const r = await cmdUpd('changelogGet', { force: !!force })
+    if (seq !== changelogSeq) return
     if (!r || !r.ok) throw new Error((r && r.error) || '主进程未返回更新内容')
     const releases = (Array.isArray(r.releases) ? r.releases : []).slice(0, MAX_VERSIONS)
     changelogLoaded = true
@@ -535,6 +557,7 @@ async function loadChangelog(force) {
       ? `共 ${releases.length} 个版本（刷新失败，显示上次缓存）`
       : `共 ${releases.length} 个版本${more}`
   } catch (err) {
+    if (seq !== changelogSeq) return
     const box = $('updChangelog')
     box.textContent = ''
     const empty = document.createElement('div')
@@ -568,7 +591,10 @@ $('btnUpdRefresh').addEventListener('click', async () => {
 window.dshBridge.onUpdate((json) => {
   try {
     const state = typeof json === 'string' ? JSON.parse(json) : json
-    if (state) renderAll(state)
+    if (state) {
+      hasLivePush = true
+      renderAll(state)
+    }
   } catch (err) {
     console.error('[update] onUpdate parse error:', err)
   }
@@ -579,14 +605,16 @@ void (async () => {
   try {
     const launcher = await cmd('updaterGetState')
     const full = await cmd('getState')
-    const env = (full && full.env) || {}
-    renderAll({
-      theme: full && full.theme,
-      launcher: launcher || {},
-      dsh: Object.assign({}, (full && full.dshUpdate) || {}, {
-        current: (env.dsh && env.dsh.version) || '',
-      }),
-    })
+    if (!hasLivePush) {
+      const env = (full && full.env) || {}
+      renderAll({
+        theme: full && full.theme,
+        launcher: launcher || {},
+        dsh: Object.assign({}, (full && full.dshUpdate) || {}, {
+          current: (env.dsh && env.dsh.version) || '',
+        }),
+      })
+    }
   } catch (err) {
     // 首帧失败不能静默：把原因写进版本行，自检与用户都能看到
     console.error('[update] initial state failed:', err)

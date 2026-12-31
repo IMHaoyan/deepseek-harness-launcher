@@ -299,9 +299,14 @@ function prepare(layout) {
         },
         write: async (raw) => {
           await fs.promises.mkdir(path.dirname(file), { recursive: true })
-          const tmp = file + '.tmp-' + process.pid
-          await fs.promises.writeFile(tmp, raw)
-          await fs.promises.rename(tmp, file)
+          const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          try {
+            await fs.promises.writeFile(tmp, raw)
+            await fs.promises.rename(tmp, file)
+          } catch (err) {
+            try { await fs.promises.unlink(tmp) } catch { /* noop */ }
+            throw err
+          }
         },
       }, 'desktop', shortcutPlatformName(opts.platform), true, publish)
       state = { ready: true, error: '' }
@@ -309,6 +314,7 @@ function prepare(layout) {
       log('desktop-shell: ready（protocol ' + (protocolVersion || '?') + '，keybindings=' + file + '）')
       return { ok: true }
     } catch (error) {
+      prepared = null // 允许环境变化（DSH 重装/升级）后重新 prepare，不永久缓存失败态
       state = { ready: false, error: (error && error.message) || String(error) }
       log('desktop-shell: 不可用，退回 web runtime：' + state.error)
       return { ok: false, error: state.error }
@@ -336,6 +342,22 @@ function ready() {
 
 function recordingActive() {
   return recording
+}
+
+function resetRecording() {
+  recording = false
+}
+
+function resetPrepared() {
+  try { persistence?.dispose?.() } catch { /* noop */ }
+  persistence = null
+  revision = ''
+  recording = false
+  protocol = null
+  protocolPath = ''
+  protocolVersion = ''
+  state = { ready: false, error: '' }
+  prepared = null
 }
 
 /** @returns {{ready:boolean,error:string,revision:string,protocolPath:string,version:string}} 诊断用 */
@@ -411,6 +433,8 @@ module.exports = {
   prepare,
   ready,
   recordingActive,
+  resetRecording,
+  resetPrepared,
   forwardKey,
   getState,
   dispose,

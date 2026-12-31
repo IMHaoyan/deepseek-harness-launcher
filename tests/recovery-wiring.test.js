@@ -85,10 +85,23 @@ test('说明页文案表覆盖新 reason（否则 fallback 成"正在启动…"�
 })
 
 // ---------- ③ plan 必须随 URL 一起下发 ----------
-test('plan 随说明页 URL 下发，且长度有上限（detail 里可能是整行插件树报错）', () => {
+test('plan 随说明页 URL 下发，且长度有上限（detail 里可能是整行插件树报错，截断后仍是合法 JSON）', () => {
   assert.match(main, /function loadingParams\(\)[\s\S]{0,400}?recoveryPlanNow\(\)/, 'loadingParams 必须把判定结果带上')
   assert.match(main, /if \(extra && extra\.plan && extra\.plan\.reason\) q \+= '&plan='/, 'loadingUrl 必须序列化 plan')
-  assert.match(main, /JSON\.stringify\(extra\.plan\)\.slice\(0, 1500\)/, 'plan 必须有长度上限')
+  const start = main.indexOf('function compactPlanJson(')
+  const end = main.indexOf('\n}\n', start) + 3
+  assert.ok(start > 0 && end > start, '应通过 compactPlanJson 在序列化前按字段截断')
+  const compactPlanJson = new Function(main.slice(start, end) + '\nreturn compactPlanJson')()
+  const raw = compactPlanJson({
+    reason: 'pluginFailed',
+    title: '服务因插件启动失败',
+    sub: 'x'.repeat(600),
+    detail: 'E'.repeat(2000),
+    primary: { id: 'disable-plugin', label: '停用插件' },
+  })
+  assert.ok(raw.length <= 1500, '序列化后的 plan 必须有长度上限')
+  const parsed = JSON.parse(raw)
+  assert.equal(parsed.primary.id, 'disable-plugin', '截断后 JSON 必须合法且保留 primary 动作')
 })
 
 // ---------- ④ 按钮文案 = 真实动作 ----------

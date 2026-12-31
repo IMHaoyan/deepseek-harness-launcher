@@ -12,7 +12,7 @@
 
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile, rename, unlink } from 'node:fs/promises'
 
 export const name = 'dsh-notify'
 
@@ -32,11 +32,22 @@ export function apply(ctx, config = {}) {
   const opts = { ...DEFAULTS, ...config }
   // 注意：DSH_HOME 只是可选环境变量（DSH 自身对缺省有 ~/.dsh 兜底），
   // 不能依赖它存在——托盘链启动的进程环境里常常没有它。
-  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  const dropbox = opts.dropbox ?? join(home, 'dshl-logs', 'notify')
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const dropbox = opts.dropbox || join(home, 'dshl-logs', 'notify')
 
   let lastAt = 0
   let seq = 0
+  const writeAtomic = async (file, content) => {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    await mkdir(dropbox, { recursive: true })
+    try {
+      await writeFile(tmp, content, 'utf8')
+      await rename(tmp, file)
+    } catch (err) {
+      await unlink(tmp).catch(() => {})
+      throw err
+    }
+  }
   const emit = (kind, title, message) => {
     const now = Date.now()
     if (now - lastAt < opts.minIntervalMs) return
@@ -44,24 +55,20 @@ export function apply(ctx, config = {}) {
     const stamp = String(now).padStart(13, '0')
     const file = join(dropbox, `notify-${stamp}-${String(seq++).padStart(4, '0')}.json`)
     const payload = JSON.stringify({ kind, title, message, url: opts.webUrl, at: now })
-    void mkdir(dropbox, { recursive: true })
-      .then(() => writeFile(file, payload, 'utf8'))
-      .catch(() => {})
+    void writeAtomic(file, payload).catch(() => {})
   }
 
   // 激活即留痕：创建目录并写时间戳标记，便于诊断"插件是否已加载"
-  void mkdir(dropbox, { recursive: true })
-    .then(() => writeFile(join(dropbox, 'loaded.stamp'), JSON.stringify({ at: Date.now(), webUrl: opts.webUrl }), 'utf8'))
-    .catch(() => {})
+  void writeAtomic(join(dropbox, 'loaded.stamp'), JSON.stringify({ at: Date.now(), webUrl: opts.webUrl })).catch(() => {})
 
   ctx.on('session/event', (session, event) => {
     // 只通知主会话：子代理/工作流子会话有自己的生命期，不打扰
     if (session?.header?.parentSession !== undefined) return
-    if (event.type === 'turn/end' && opts.notifyCompleted && event.data.reason.kind === 'completed') {
+    if (event?.type === 'turn/end' && opts.notifyCompleted && event?.data?.reason?.kind === 'completed') {
       emit('completed', 'DeepSeek Harness', '对话已完成')
-    } else if (event.type === 'approval/asked' && opts.notifyApproval) {
-      emit('approval', 'DeepSeek Harness', `需要你的选择：${event.data.toolName}`)
-    } else if (event.type === 'tool/call' && opts.notifyQuestion && event.data.name === 'ask_user_question') {
+    } else if (event?.type === 'approval/asked' && opts.notifyApproval) {
+      emit('approval', 'DeepSeek Harness', `需要你的选择：${event?.data?.toolName || '未知工具'}`)
+    } else if (event?.type === 'tool/call' && opts.notifyQuestion && event?.data?.name === 'ask_user_question') {
       emit('question', 'DeepSeek Harness', 'DSH 向你提问，需要你的选择')
     }
   })

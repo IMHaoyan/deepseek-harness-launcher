@@ -25,6 +25,8 @@ function decodeFileUrl(raw) {
   try {
     const url = new URL(raw)
     if (url.protocol !== 'file:') return ''
+    // 拒绝带远端主机名的 file://host/...（如 file://attacker.com/C:/...），只接受空主机或 localhost
+    if (url.hostname && url.hostname.toLowerCase() !== 'localhost') return ''
     let pathname = decodeURIComponent(url.pathname)
     // file:///C:/x → /C:/x：盘符前面的斜杠不是路径的一部分
     if (/^\/[A-Za-z]:[\\/]/u.test(pathname)) pathname = pathname.slice(1)
@@ -49,6 +51,7 @@ function classifyOpenRequest(payload, platform = process.platform) {
   if (/[\u0000-\u001f\u007f]/u.test(raw)) return { ok: false, mode, path: '', error: '路径包含控制字符' }
   const decoded = decodeFileUrl(raw)
   if (!decoded) return { ok: false, mode, path: '', error: '无法解析 file: 地址' }
+  if (/[\u0000-\u001f\u007f]/u.test(decoded)) return { ok: false, mode, path: '', error: '路径包含控制字符' }
   if (decoded.startsWith('\\\\')) return { ok: false, mode, path: '', error: '不接受 UNC 路径' }
   const windowsAbsolute = DRIVE_PATH.test(decoded)
   const posixAbsolute = platform !== 'win32' && decoded.startsWith('/') && !decoded.startsWith('//')

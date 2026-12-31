@@ -78,9 +78,10 @@ const args = parseArgs(process.argv)
 
 const SELF_TEST = !!args.selftest
 const HOST = args.host || '127.0.0.1'
-// 运行端口：命令行 --port 优先；其次配置项（默认 3080）；自检固定 3999。
+// 运行端口：命令行 --port 优先；其次配置项（默认 3080）；自检默认 3999（若被 Windows 保留则自动选空闲端口）。
 // 运行时可变（设置页"服务端口"），启动时按配置重算，切换后由 setPort 重启服务。
-let PORT = args.port || (SELF_TEST ? 3999 : 3080)
+let selfTestPort = args.port || 3999
+let PORT = args.port || (SELF_TEST ? selfTestPort : 3080)
 let WEB_URL = `http://${HOST}:${PORT}`
 const READY_TIMEOUT_SEC = 60
 // 启动器安装包的发布页：自动更新失败（尤其 GitHub 不可达）时，界面用「手动下载」打开它。
@@ -95,7 +96,7 @@ const USAGE_STATS_URL = 'https://dshl-stats.dshl-stats-8ba81e.workers.dev/v1/rep
 // seed=true（仅启动时）：命令行 --port 优先，作为本次会话的种子；运行时（设置页/一键换端口）一律以 Config.port 为准，
 // 否则 CLI 端口会永久压住切换后的新端口（bug：换端口"一直卡住"）。
 function applyRuntimePort(seed = false) {
-  const p = (seed && args.port) || (SELF_TEST ? 3999 : (Number.isInteger(Config.port) && Config.port >= 1024 && Config.port <= 65535 && Config.port !== 0 ? Config.port : 3080))
+  const p = (seed && args.port) || (SELF_TEST ? selfTestPort : (Number.isInteger(Config.port) && Config.port >= 1024 && Config.port <= 65535 && Config.port !== 0 ? Config.port : 3080))
   if (p !== PORT) {
     PORT = p
     WEB_URL = `http://${HOST}:${PORT}`
@@ -142,6 +143,11 @@ let updateWindowHandle = null
 const Config = { consoleZoom: 100, webZoom: 100, titlebarColor: 'dsh', lastDshTheme: '', notify: true, autoRestart: true, tabsEnabled: false, desktopShell: !SELF_TEST, desktopShellAutoEnabledFor: '', port: 0, feedbackWebhook: '', feedbackChunkChars: 0, webWindowWidth: 0, webWindowHeight: 0, webWindowMaximized: false, webWindowX: null, webWindowY: null, harnessRoot: '', nodePath: '', nodeGatePath: '', dshVersion: 'latest', pnpmVersion: '11.8.0', dshChannel: 'latest', launcherChannel: 'latest', launcherUpdateSource: 'auto', launcherUpdateMirror: '', launcherUpdateSourceOk: '', nodeMajor: envDetect.DEFAULT_NODE_MAJOR, nodeMajorMigratedTo: '', dshTargetEngines: null, nodeMirror: '', npmRegistry: '', npmGlobalRoot: '', nodeInstallMode: 'msi', dshRegistryOk: '', dshUpdateCheckedAt: 0, dshMigrateRetryAt: 0, defExcludeTryVersion: '', panelHideNotified: false, crashNoticeSeen: '', crashNoticeDismissed: '', crashStreak: 0, lastCrashReportedAt: '', pluginMarketAutoTryVersion: '', pluginMarketDeclined: false, pluginSetupChoice: 'pending', pluginSetupSelectedIds: null, pluginAutoInstallTriedVersion: '', pluginRetiredCleanupVersion: '', pluginAutoDeclined: {}, pluginNotes: {}, pluginSafeModeBackup: null, pluginQuarantine: null, pluginPendingRestart: { count: 0, names: [], mode: 'restart' }, pluginGateNotice: null, notifyCategories: { service: true, recovery: true, update: true }, notifiedLauncherVersion: '', notifiedDshVersion: '', bridgePayloadMigrated: '', nodeGateDone: '', usageStats: false, usageStatsUrl: '', usageStatsAt: 0 }
 // 默认接收端在配置对象之外赋值：Config 这一行会被测试按源码片段求值，不能引用外部常量。
 Config.usageStatsUrl = USAGE_STATS_URL
+const DEFAULT_CONFIG_SNAPSHOT = JSON.parse(JSON.stringify(Config))
+function resetConfigToDefaults() {
+  Object.assign(Config, JSON.parse(JSON.stringify(DEFAULT_CONFIG_SNAPSHOT)))
+}
+let configRestoreInProgress = false
 let firstRun = false
 let harnessRoot = ''
 let uiZoomLoaded = false // 界面缩放是否来自用户持久化设置（未设置过才跟随系统默认）
@@ -168,7 +174,7 @@ desktopShell.registerConfigChannel(ipcMain, {
 // ---------- 环境探测/安装（env-detect.js / env-install.js） ----------
 let envReport = null
 let envRefreshSeq = 0
-let envForceRefreshInFlight = false
+let envForceRefreshCount = 0
 // 显式「升级 Node.js」任务是否停过服务：失败/取消后要负责把服务拉回来（成功路径由 onDone 自动启动）
 let nodeUpgradeRestartPending = false
 // 闸门通知/日志只在本次运行里各发一次，避免每次启动尝试都弹、都写
@@ -212,20 +218,31 @@ function recordNodeGateDone(reason) {
 async function settleNodeGateAfterInstall(snap) {
   const items = snap && snap.job && Array.isArray(snap.job.items) ? snap.job.items : []
   if (!items.includes('node')) return
+  const installedMode = (snap && snap.job && snap.job.nodeMode) || ''
   let gate = nodeGateState()
-  // pin 只记我们装的那份（与用户手写的 nodePath 分开）：指向的文件没了就重写，避免探测退回旧版本。
   if (process.platform === 'win32') {
-    const dir = envDetect.userNodeDir()
-    const bin = dir ? path.join(dir, 'node.exe') : ''
-    if (bin && fs.existsSync(bin) && Config.nodeGatePath !== bin) {
-      let version = ''
-      try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { /* 读不到就不固定 */ }
-      const major = nodeGate.majorOf(version)
-      if (major !== null && major >= nodeGate.TARGET_MAJOR) {
-        Config.nodeGatePath = bin
-        try { saveConfig() } catch { /* 写不进去就保持原样：闸门继续拦，不放行 */ }
+    if (installedMode === 'msi') {
+      // 迁移/安装到官方 MSI 后，必须清掉旧的用户级 zip 固定路径（gate-pin 优先级高于 MSI，不清会继续跑旧 zip Node）
+      if (Config.nodeGatePath) {
+        Config.nodeGatePath = ''
+        try { saveConfig() } catch { /* noop */ }
         await refreshEnv(true)
         gate = nodeGateState()
+      }
+    } else {
+      // pin 只记我们装的那份用户级 Node（与用户手写的 nodePath 分开）：指向的文件没了就重写，避免探测退回旧版本。
+      const dir = envDetect.userNodeDir()
+      const bin = dir ? path.join(dir, 'node.exe') : ''
+      if (bin && fs.existsSync(bin) && Config.nodeGatePath !== bin) {
+        let version = ''
+        try { version = String(execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true }) || '').trim().replace(/^v/i, '') } catch { /* 读不到就不固定 */ }
+        const major = nodeGate.majorOf(version)
+        if (major !== null && major >= nodeGate.TARGET_MAJOR) {
+          Config.nodeGatePath = bin
+          try { saveConfig() } catch { /* 写不进去就保持原样：闸门继续拦，不放行 */ }
+          await refreshEnv(true)
+          gate = nodeGateState()
+        }
       }
     }
   }
@@ -323,6 +340,16 @@ function initEnvRuntime() {
     ASSETS_DIR,
     log,
     saveConfig, // 安装侧记账 npm 全局根后立刻落盘（探测/更新都读它）
+    getDefenderExclusions: () => missingDefenderExclusions(),
+    onDefenderApplied: (result) => {
+      if (!app.isPackaged || !IS_WIN) return
+      Config.defExcludeTryVersion = app.getVersion()
+      try { saveConfig() } catch { /* noop */ }
+      log('defender: 已随官方 MSI 提权尝试添加排除项：' + String(result || ''))
+    },
+    onDshInstallStart: () => {
+      if (typeof prewarmPresetPluginVersions === 'function') void prewarmPresetPluginVersions()
+    },
     onPush: pushEnv,
     onDone: () => {
       nodeUpgradeRestartPending = false // 成功路径统一由 afterEnvInstallDone 启动服务
@@ -408,15 +435,15 @@ async function startNodeUpgradeThenDshUpdate() {
 }
 
 async function refreshEnv(force = false) {
+  // 强制检测（安装完成后）在途期间，直接跳过非强制调用，避免递增 envRefreshSeq 误丢弃强探新鲜结果。
+  if (!force && envForceRefreshCount > 0) return envReport
   // 序号守卫：并发检测时只允许"最新一次调用"的结果写入 envReport，
   // 防止安装期间发起的旧检测（读到半成品文件系统）晚于安装完成后的强制检测返回、把就绪状态覆盖回未就绪。
   const seq = ++envRefreshSeq
-  if (force) envForceRefreshInFlight = true
+  if (force) envForceRefreshCount++
   try {
     const report = await envDetect.detectEnv(force)
-    if (force) envForceRefreshInFlight = false
-    // 强制检测（安装完成后）在途期间，非强制调用返回的缓存结果一律不写入，等强制结果落定
-    if (!force && envForceRefreshInFlight) return envReport
+    if (!force && envForceRefreshCount > 0) return envReport
     if (seq !== envRefreshSeq) { log('env refresh result dropped (newer detection in flight)'); return envReport }
     const changed = !envReport || JSON.stringify(envReport) !== JSON.stringify(report)
     envReport = report
@@ -445,9 +472,10 @@ async function refreshEnv(force = false) {
     }
     return report
   } catch (err) {
-    if (force) envForceRefreshInFlight = false
     log('env detect failed: ' + err.message)
     return envReport
+  } finally {
+    if (force) envForceRefreshCount = Math.max(0, envForceRefreshCount - 1)
   }
 }
 
@@ -530,20 +558,68 @@ async function addDefenderExclusions(paths) {
   return text
 }
 
-async function maybeApplyDefenderExclusion() {
-  if (!app.isPackaged || !IS_WIN) return
-  if (Config.defExcludeTryVersion === app.getVersion()) return
-  Config.defExcludeTryVersion = app.getVersion()
-  try { saveConfig() } catch { /* noop */ }
-  const paths = [
+// Defender 排除路径清单（单一事实源）：涵盖启动器、全局 npm（DSH 落点）、~/.dsh、
+// npm 缓存、pnpm store（预装与后续插件解压落盘）以及用户级 Node 目录。
+function defenderExclusionPaths() {
+  const list = [
     path.dirname(app.getPath('exe')), // dshl 安装目录
-    path.join(process.env.APPDATA || '', 'npm'), // npm 全局目录（DSH 包）
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '', // npm 全局目录（DSH 包）
     path.join(os.homedir(), '.dsh'), // DSH 配置 / profile / 会话
     // npm 共享缓存：安装时所有 tarball 都解在这里，实时扫描会造成 EBUSY/EPERM 类"即刻失败"，
     // 表现就是"更新要重试几次才成功"。LOCALAPPDATA 缺失时不要 join（会得到相对路径 'npm-cache'）。
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'npm-cache') : '',
     path.join(os.homedir(), '.npm'), // npm 在 HOME 下的另一种默认缓存位置
+    // pnpm 内容寻址仓库与用户级 Node 目录：首装插件与兜底 Node 解压都在此处产生大量小文件
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'pnpm', 'store') : '',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs') : '',
   ].filter(Boolean)
+  const seen = new Set()
+  return list.filter((p) => {
+    const key = p.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+// 启动时若发现即将通过官方 MSI 首装 Node.js，把 Defender 排除项合并到 MSI 的同一次 UAC 提权里：
+// 既把 2 次 UAC 合并为 1 次，又确保排除项在 DSH 4 万+ 文件落盘之前生效。
+function shouldDeferDefenderExclusionForMsi(report, cfg = Config) {
+  if (!app.isPackaged || !IS_WIN) return false
+  if (cfg && cfg.defExcludeTryVersion === app.getVersion()) return false
+  const nodeStatus = report && report.node && report.node.status
+  if (nodeStatus !== 'missing' && nodeStatus !== 'tooOld') return false
+  if (process.env.DSHL_NODE_INSTALL === 'user' || (cfg && cfg.nodeInstallMode === 'user')) return false
+  if (envDetect && typeof envDetect.detectVersionManager === 'function' && envDetect.detectVersionManager()) return false
+  return true
+}
+
+// 只读探测当前缺失的 Defender 排除项（免管理员权限）；已试过本版本或读取失败返回空数组（fail-closed）
+async function missingDefenderExclusions() {
+  if (!app.isPackaged || !IS_WIN) return []
+  if (Config.defExcludeTryVersion === app.getVersion()) return []
+  const paths = defenderExclusionPaths()
+  try {
+    const cur = await readDefenderExclusions()
+    const missing = paths.filter((p) => !cur.some((c) => c.toLowerCase() === p.toLowerCase()))
+    if (!missing.length) {
+      Config.defExcludeTryVersion = app.getVersion()
+      try { saveConfig() } catch { /* noop */ }
+      log('defender: 排除项已存在，跳过')
+    }
+    return missing
+  } catch (e) {
+    log('defender: 读取排除项失败（跳过合并）：' + (e && e.message ? e.message : String(e)))
+    return []
+  }
+}
+
+async function maybeApplyDefenderExclusion() {
+  if (!app.isPackaged || !IS_WIN) return
+  if (Config.defExcludeTryVersion === app.getVersion()) return
+  Config.defExcludeTryVersion = app.getVersion()
+  try { saveConfig() } catch { /* noop */ }
+  const paths = defenderExclusionPaths()
   log('defender: 检查排除项（' + paths.join('；') + '）…')
   try {
     const cur = await readDefenderExclusions()
@@ -782,6 +858,26 @@ function applyConfigJson(cfg) {
         ? quarantine.removedFromBundles.filter((x) => typeof x === 'string').slice(0, 64) : [],
     }
   }
+  // 默认代装被版本门禁挡住时的「未装上清单」提醒：跨重启保留，直到用户点过确认后清除
+  Config.pluginGateNotice = null
+  if (cfg.pluginGateNotice && typeof cfg.pluginGateNotice === 'object' && Array.isArray(cfg.pluginGateNotice.items)) {
+    const items = cfg.pluginGateNotice.items
+      .filter((x) => x && typeof x === 'object' && typeof x.npm === 'string' && x.npm)
+      .slice(0, 32)
+      .map((x) => ({
+        id: String(x.id || ''),
+        name: String(x.name || x.npm),
+        npm: String(x.npm),
+        version: String(x.version || ''),
+        dshVersion: String(x.dshVersion || ''),
+      }))
+    if (items.length) {
+      Config.pluginGateNotice = {
+        at: Number.isFinite(cfg.pluginGateNotice.at) && cfg.pluginGateNotice.at > 0 ? cfg.pluginGateNotice.at : 0,
+        items,
+      }
+    }
+  }
   // 旧版「随包 payload」→ npm 版本的一次性迁移：只做一次，避免每次启动都读 profile
   if (typeof cfg.bridgePayloadMigrated === 'string') Config.bridgePayloadMigrated = cfg.bridgePayloadMigrated
   // 通知分类开关与「每版本只提醒一次」记账：类型不符一律回默认值（缺省即默认）
@@ -849,10 +945,12 @@ function loadConfig() {
   }
 }
 
-// 健康快照恢复后：从磁盘重新加载配置到内存 Config（避免"文件已回退、内存还是旧值"的错位）
+// 健康快照恢复后：先将内存 Config 复位到默认值，再从磁盘重新加载快照（防止快照中缺省/空值字段被旧内存脏值残留并反写覆盖）
 function mergeConfigFromDisk() {
   try {
-    applyConfigJson(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')))
+    const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'))
+    resetConfigToDefaults()
+    applyConfigJson(parsed)
     if (configMigrationPending) {
       configMigrationPending = false
       saveConfig()
@@ -870,6 +968,10 @@ function warnConfigSaveFailure(message) {
 }
 
 function saveConfig() {
+  if (configRestoreInProgress) {
+    log('config save skipped while checkpoint restore is in progress')
+    return false
+  }
   try {
     writeFileAtomicSync(CONFIG_PATH, JSON.stringify(Config, null, 2))
     return true
@@ -1392,6 +1494,7 @@ async function handlePortOccupied(source, retryDepth = 0) {
     if (verdict === 'retry-start') {
       log(`端口 ${PORT} 在占有者确认窗口内变为空闲：由启动器直接拉起服务`)
       if (retryDepth >= 1) break // 极端抖动：不再递归，按冲突处理，交给用户在控制台决定
+      if (source && source !== 'start') return startServer(retryDepth + 1)
       return startServerInner(retryDepth + 1) // 递归走内部实现，否则会等回自己这次的 startPromise
     }
     if (verdict === 'conflict') {
@@ -1408,12 +1511,13 @@ async function handlePortOccupied(source, retryDepth = 0) {
   const occupant = dshUnverified
     ? '上的服务确认是 DSH，但进程 PID 无法核实（监听取证失败）'
     : `被其他程序占用（PID ${pid || '未知'}）`
-  // 自动找下一个空闲端口作为建议，控制台提供"换到该端口并启动"一键入口
-  const suggested = await findFreePort(PORT + 1)
+  const suggested = dshUnverified ? 0 : await findBindablePort(PORT < 15000 ? 15081 : PORT + 1)
   server.suggestedPort = suggested
-  server.blockedReason = suggested
-    ? `端口 ${PORT} ${occupant}，已拒绝接管；建议切换到空闲端口 ${suggested}（DSHL 控制台可一键切换），或重启启动器后重试`
-    : `端口 ${PORT} ${occupant}，已拒绝接管；附近端口均被占用，请关闭占用程序后重试`
+  server.blockedReason = dshUnverified
+    ? `端口 ${PORT} ${occupant}，已拒绝接管；请重启启动器或手动关闭旧 DSH 进程后重试`
+    : (suggested
+      ? `端口 ${PORT} ${occupant}，已拒绝接管；建议切换到空闲端口 ${suggested}（DSHL 控制台可一键切换），或重启启动器后重试`
+      : `端口 ${PORT} ${occupant}，已拒绝接管；附近端口均被占用，请关闭占用程序后重试`)
   log(server.blockedReason)
   lifecycle.emit('service.blocked', { port: PORT, reason: 'port-conflict' })
   return false
@@ -1553,7 +1657,10 @@ async function startServerInner(occupantRetry = 0) {
   // 这些写入必须在 profile 写锁内：控制台可能正好在装/卸插件（pnpm 正在改写同一棵树），
   // 两路并发写 profile 正是"装完插件 DSH 就起不来"的来源。拿不到锁就跳过本次辅助写入，
   // 绝不并发；下次启动会再补。
-  const releaseProfileWrite = tryBeginProfileOp('启动前 profile 写入', { skipSnapshot: true })
+  const ownProfileLock = profileOpStartDepth > 0 && profileOpBusy()
+  const releaseProfileWrite = ownProfileLock
+    ? (() => {})
+    : tryBeginProfileOp('启动前 profile 写入', { skipSnapshot: true })
   if (!releaseProfileWrite) {
     log('启动前 profile 写入跳过：另一个插件操作正在改写 profile（下次启动再补）')
     if (!SELF_TEST) setDesktopShellGate(false, Config.desktopShell ? 'profile-busy' : 'disabled', 'start')
@@ -1754,8 +1861,9 @@ async function startServerInner(occupantRetry = 0) {
   let pushedPhase = null // 上一次推给说明页的"当前环节"
   let pushedAt = 0
   while (Date.now() < deadline) {
-    if (server.stopping || server.startedStopping) return false // 用户主动停止：不算端口问题
+    if (server.stopping || reallyExit || server.gen !== gen) { child.__starting = false; return false } // 用户主动停止/退出/换代
     if (server.child !== child || child.exitCode !== null) {
+      child.__starting = false
       // 启动阶段就退出：若是端口无法监听，按冲突上报（控制台给一键换端口入口）
       if (bindErr) await reportBindBlocked(bindErr)
       // 否则也要留下证据：这条路径原来既不计数也不解释，用户只看到"启动失败"四个字
@@ -1770,18 +1878,26 @@ async function startServerInner(occupantRetry = 0) {
       pushLoadingProgress()
     }
     if (await portOpen()) {
+      if (server.stopping || reallyExit || server.gen !== gen || server.child !== child || child.exitCode !== null) {
+        child.__starting = false
+        return false
+      }
       // 端口有人应答 ≠ 我们的服务起来了。事故里就是这一步把别人的应答当成了就绪，
       // 于是我们的孩子与后继抢同一端口 → EADDRINUSE 循环。必须核对监听者是谁。
       const listener = await findListenPid()
+      if (server.stopping || reallyExit || server.gen !== gen || server.child !== child || child.exitCode !== null) {
+        child.__starting = false
+        return false
+      }
       const verdict = handover.classifyReadiness({ listenerPid: listener, childPid: child.pid, sigMatched: false })
       if (verdict === 'ready' || verdict === 'ready-unverified') return markReady(child, verdict)
       const matched = await matchSuccessorPid(listener)
-      claimSuccessor(matched, listener, { fromPid: child.pid, source: 'startup', elapsedMs: 0 })
       try { await abandonChild(child) } catch (err) {
         lastServiceError = redact(err && err.message || String(err))
         log('未就绪子进程清理失败：' + lastServiceError)
         return false // 保留句柄，不把终止失败藏成已接管/已就绪
       }
+      claimSuccessor(matched, listener, { fromPid: child.pid, source: 'startup', elapsedMs: 0 })
       if (server.claimed()) return true
       return handlePortOccupied('ready-refused')
     }
@@ -1830,7 +1946,7 @@ function killPid(pid, force) {
 async function readProcessIdentity(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null
   if (IS_WIN) {
-    const r = await runPwsh(`$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { [pscustomobject]@{ startedAt = [string]$p.CreationDate.ToUniversalTime().Ticks; cmdline = $p.CommandLine } | ConvertTo-Json -Compress }`, { timeoutMs: CMDLINE_TIMEOUT_MS })
+    const r = await runPwsh(`$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { [pscustomobject]@{ startedAt = [string]$p.CreationDate.ToUniversalTime().ToFileTimeUtc(); cmdline = $p.CommandLine } | ConvertTo-Json -Compress }`, { timeoutMs: CMDLINE_TIMEOUT_MS })
     if (!r.ok || r.stderr.trim()) return null
     try {
       const value = JSON.parse(r.stdout)
@@ -2030,6 +2146,10 @@ function markReady(child, ownerVerdict) {
     log('插件未生效（重启不会改变）：' + activationIssues
       .map((it) => it.packageName + ' → ' + pluginActivation.describeActivationIssue(it)).join('；'))
   }
+  // 若启动前曾因临时条件未激活桌面壳闸门，自管服务就绪后再核对一次，防止闸门卡死在旧降级态
+  if (!SELF_TEST && Config.desktopShell && !desktopGate.active) {
+    void refreshDesktopShellGate('ready')
+  }
   return true
 }
 
@@ -2083,6 +2203,7 @@ async function runHandover(fromPid, code, signal) {
   let candidateCount = 0
   let currentGenCandidates = 0
   let lastScan = 0
+  let prevListener = 0
   let verdict = 'pending'
   let diag = null
   server.settling = true
@@ -2091,8 +2212,10 @@ async function runHandover(fromPid, code, signal) {
     const lr = await findListener()
     listenerStatus = lr.status
     listener = lr.status === 'found' ? lr.pid : 0
-    if (Date.now() - lastScan >= HANDOVER_SCAN_MS) {
+    // 监听者刚出现或变化时立即复核身份，不等 600ms 扫描节流，避免把新后继误判为 external
+    if (Date.now() - lastScan >= HANDOVER_SCAN_MS || (listener > 0 && listener !== prevListener)) {
       lastScan = Date.now()
+      prevListener = listener
       if (listener > 0) {
         matched = await matchSuccessorPid(listener)
         matchedCreatedAt = 0
@@ -2338,10 +2461,12 @@ async function stopServerInner({ managedOnly = false, force = false } = {}) {
 async function restartForAuth() {
   if (!server.authPending && !server.claimed()) { log('restartForAuth ignored（当前无需恢复页面凭据）'); return }
   log('restartForAuth：由启动器重启服务以恢复页面访问凭据')
+  webLoadTabs('restartManual')
   const stopped = await stopServer()
-  if (!stopped) return
+  if (!stopped) { void refreshWebUiPhase(); return }
   const ok = await handleStart()
   if (ok) void refreshWebUiOnReady(true)
+  else void refreshWebUiPhase()
   broadcastState()
 }
 
@@ -2818,7 +2943,8 @@ function clearServiceFailureTracking() {
 }
 
 function deterministicFailure() {
-  if (!bootFailure.isDeterministic(lastBootFailure)) return null
+  if (!lastBootFailure || !lastBootFailureInfo) return null
+  if (!bootFailure.isDeterministic({ eligible: lastBootFailureInfo.eligible === true, count: lastBootFailure.count })) return null
   return Object.assign({}, lastBootFailureInfo, { count: lastBootFailure.count })
 }
 
@@ -3022,9 +3148,11 @@ function previewBootRepair(actionId) {
   let targets = []
   if (actionId === 'disable-plugin' || actionId === 'uninstall-plugin') {
     const cap = recoveryCapabilities()
+    // 与 recovery-plan.js 保持同一判定谓词：已禁用仍报错的插件允许卸载，避免「按钮存在但预览报 stale」死循环
+    const disableable = (p) => p.toggleable && !p.disabled
     const batch = (cap.plugins || []).filter((p) => (actionId === 'disable-plugin'
-      ? p.toggleable && !p.disabled
-      : !p.toggleable && p.installed && !p.disabled))
+      ? disableable(p)
+      : p.installed && !disableable(p)))
     if (!batch.length) {
       const why = actionId === 'disable-plugin' ? '已无法识别这些插件的加载项' : '这些插件已不在当前 Profile 中'
       return { ok: false, error: why, stale: true }
@@ -3535,7 +3663,17 @@ async function attemptConfigRecovery(force) {
   if (target === null) return
   recoveryDone = true
   try {
-    const r = health.restore(target)
+    configRestoreInProgress = true
+    let r
+    try {
+      r = health.restore(target)
+      if (r.status === 'restored') {
+        invalidateRecoverySlots()
+        mergeConfigFromDisk() // 文件已回退，内存 Config 同步
+      }
+    } finally {
+      configRestoreInProgress = false
+    }
     if (r.status !== 'restored') {
       log('config recovery: restore no-op')
       return
@@ -3543,8 +3681,6 @@ async function attemptConfigRecovery(force) {
     lastRestoredSlot = r.slotId
     lastRecoveryAt = new Date().toISOString()
     lastRestoreBackup = path.basename(r.backupPath)
-    invalidateRecoverySlots()
-    mergeConfigFromDisk() // 文件已回退，内存 Config 同步
     applyRuntimePort() // 端口可能随快照回退
     // 配置可能已变化（nodePath/harnessRoot/port）：重新探测环境，重试基于新配置而非旧缓存
     try { await refreshEnv(true) } catch (e) { log('config recovery: env refresh failed: ' + e.message) }
@@ -3584,8 +3720,18 @@ async function restoreCheckpoint(slotId) {
       if (await stopServer() !== true) throw new Error('服务正在停止中，未确认停止，已暂停回退')
     }
     markLoadingProgress('restore') // 说明页步骤：写回健康检查点
-    const r = health.restore(slotId)
-    invalidateRecoverySlots()
+    configRestoreInProgress = true
+    let r
+    try {
+      r = health.restore(slotId)
+      invalidateRecoverySlots()
+      if (r.status === 'restored') {
+        markLoadingProgress('reload') // 说明页步骤：重载配置并重新探测环境
+        mergeConfigFromDisk()
+      }
+    } finally {
+      configRestoreInProgress = false
+    }
     if (r.status !== 'restored') {
       log(`health: manual restore no-op (slot ${slotId})`)
       if (!server.running()) await handleStart()
@@ -3595,8 +3741,6 @@ async function restoreCheckpoint(slotId) {
     lastRestoredSlot = r.slotId
     lastRecoveryAt = new Date().toISOString()
     lastRestoreBackup = path.basename(r.backupPath)
-    markLoadingProgress('reload') // 说明页步骤：重载配置并重新探测环境
-    mergeConfigFromDisk()
     applyRuntimePort()
     try { await refreshEnv(true) } catch (e) { log('manual restore: env refresh failed: ' + (e && e.message ? e.message : String(e))) }
     clearRestartTracking()
@@ -3742,6 +3886,14 @@ function tryBeginBackgroundProfileOp(label) {
   if (!release) log(`[profile-lock] ${label} 跳过：${PROFILE_BUSY_ERROR}`)
   return release
 }
+
+// 当前操作已持有 profileOp / pluginSetup.running 且完成了自己的 profile 写入，进入启动/重启阶段时
+// 允许同一次启动内的启动前辅助写入复用外层锁（同时继续拦截其它并发写入口），消除 profile-busy 自撞。
+let profileOpStartDepth = 0
+async function withOwnedProfileStart(fn) {
+  profileOpStartDepth++
+  try { return await fn() } finally { profileOpStartDepth-- }
+}
 /**
  * 让插件变更真正生效：重启服务 + 强制重载页面 + 通知。
  * 注意：**安装/卸载插件本身不需要重启**（pnpm 只是改 profile 目录），重启是为了让正在跑的 DSH 进程加载新插件。
@@ -3756,15 +3908,18 @@ async function applyPluginChange(verb, version, spec = {}) {
     webLoadTabs('plugin')
     if (await stopServer() !== true) throw new Error('服务正在停止中，尚未确认停止，已暂停重启')
   }
-  const ok = await handleStart()
+  const ok = await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart())
+  const verbLabel = verb === 'install' ? '已安装' : verb === 'toggle' ? '开关已更新' : '已卸载'
   if (ok) {
     clearPendingPluginRestart() // 已经重启，挂起的变更随之生效
     clearPluginReceipts() // 生效即过期：✓ 回执退场，真实状态由版本号 + 状态胶囊表达
     invalidatePluginInventory() // profile 刚被改写：插件页的"其余插件"分组要立刻反映出来
     refreshWebUiOnReady(true)
-    notify('DeepSeek Harness', verb === 'install' ? `${spec.label}已安装（${name}），服务已重启生效` : `${spec.label}已卸载，服务已重启生效`, undefined, 'recovery')
+    const suffix = verb === 'install' && name ? `（${name}）` : ''
+    notify('DeepSeek Harness', `${spec.label}${verbLabel}${suffix}，服务已重启生效`, undefined, 'recovery')
   } else {
-    notify('DeepSeek Harness', `${spec.label}${verb === 'install' ? '已安装' : '已卸载'}，但服务重启失败，请查看控制台日志`, undefined, 'recovery')
+    if (!SELF_TEST) void refreshWebUiPhase()
+    notify('DeepSeek Harness', `${spec.label}${verbLabel}，但服务重启失败，请查看控制台日志`, undefined, 'recovery')
   }
   broadcastState()
   return ok
@@ -4047,11 +4202,13 @@ async function installManagedMarket(opts = {}) {
   const beforeRows = pluginSwitch.rowIdsForPackage(market.PLUGIN_NAME)
   const beforeCarriers = pluginSwitch.carrierDisableIds(market.PLUGIN_NAME)
   const wasDisabled = pluginSwitch.isDisabled(market.PLUGIN_NAME)
+  let targetVersion = ''
   if (opts.grantExemption) {
     const granted = await grantVersionExemptionFor(market.PLUGIN_NAME)
     if (!granted.ok) return granted
+    targetVersion = granted.version || ''
   }
-  const r = await market.install({ force: !!opts.force })
+  const r = await market.install({ force: !!opts.force, targetVersion: targetVersion || undefined })
   if (r.ok) {
     const afterRows = pluginSwitch.rowIdsForPackage(market.PLUGIN_NAME)
     const afterCarriers = pluginSwitch.carrierDisableIds(market.PLUGIN_NAME)
@@ -4164,7 +4321,7 @@ const MANAGED_NPM_PLUGINS = [
     icon: '🔀',
     category: '会话管理',
     repo: 'https://github.com/deepseek-ai/deepseek-harness',
-    official: true,
+    // 官方实验包不挂「官方推荐」：推荐只给注册表指定的第三方包。
     // officialDsh：未内置时只装/查 pkg@<当前 DSH 版本>（npm latest 滞后且 peer 锁精确版本）；
     // 进入 @deepseek-ai/dsh dependencies 转为官方内置后不再显示卡片（启停交给 DSH），拒绝装卸，不强卸 profile 残留副本。
     officialDsh: true,
@@ -4303,7 +4460,7 @@ function pluginRepoOf(id) {
 /**
  * 卡片上的归属标签（一枚或多枚，筛选就按 key 算）：
  *   preinstall —— DSHL 预装集合：注册表声明 autoInstall 的那批 + 插件市场。
- *   official   —— DeepSeek 官方推荐：注册表里声明 official 的那几个（插件市场也在内）。
+ *   official   —— 官方推荐：开发者在注册表里声明 official 的第三方包（官方实验包 officialDsh 不参与）。
  * key 是筛选依据、label 只给人看：用户把某个预装插件的自动安装关掉后，label 换成中性的状态说明
  * （已关闭自动安装 / 不自动安装 / payload 不可用 / 已关闭），但它**仍然算预装集合成员** ——
  * 否则一次关闭就把它从「DSHL 预装」里筛没了，与「按注册表意图分组」这套口径对不上。
@@ -4716,17 +4873,29 @@ function snapshotProfileFiles(paths) {
  * patchExisted=false 表示原状态没有补丁层：恢复时要把当前补丁文件删掉，
  * 否则隔离/安全模式期间新建的停用行会留下来，插件仍然起不来。
  */
+function copyFileAtomicSync(src, dest) {
+  const text = fs.readFileSync(src)
+  const tmp = `${dest}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    fs.writeFileSync(tmp, text)
+    fs.renameSync(tmp, dest)
+  } catch (err) {
+    try { fs.unlinkSync(tmp) } catch { /* noop */ }
+    throw err
+  }
+}
+
 function restoreProfileFiles(snap) {
   if (snap.patchExisted === true) {
     if (!snap.patch || !fs.existsSync(snap.patch)) throw new Error('补丁层备份已不存在：' + (snap.patch || '(空路径)'))
-    fs.copyFileSync(snap.patch, DSH_PROFILE_PATCH)
+    copyFileAtomicSync(snap.patch, DSH_PROFILE_PATCH)
   } else if (snap.patchExisted === false) {
     if (fs.existsSync(DSH_PROFILE_PATCH)) fs.unlinkSync(DSH_PROFILE_PATCH)
   } else if (snap.patch && fs.existsSync(snap.patch)) {
     // 旧记录没有 patchExisted：有备份就恢复，没有就保持现状
-    fs.copyFileSync(snap.patch, DSH_PROFILE_PATCH)
+    copyFileAtomicSync(snap.patch, DSH_PROFILE_PATCH)
   }
-  fs.copyFileSync(snap.manifest, DSH_PROFILE_PACKAGE)
+  copyFileAtomicSync(snap.manifest, DSH_PROFILE_PACKAGE)
 }
 
 function dropProfileSnapshot(snap) {
@@ -4841,7 +5010,10 @@ async function enablePluginSafeMode() {
   }
   invalidatePluginInventory()
   log(`插件安全模式：已临时停用 ${thirdParty.length} 个第三方 bundle（${thirdParty.join('、')}）；备份 ${backup.manifest}`)
-  const r = await restartDshForConsole()
+  const ownedStart = typeof profileOpStartDepth === 'number'
+  if (ownedStart) profileOpStartDepth++
+  let r
+  try { r = await restartDshForConsole() } finally { if (ownedStart) profileOpStartDepth-- }
   if (r && r.ok === false) {
     return { ok: false, error: 'Profile 已切换，但服务重启失败（' + (r.reason || 'unknown') + '）', backup: backup.manifest, removed: thirdParty, warnings }
   }
@@ -4881,7 +5053,10 @@ async function restorePluginSafeMode() {
   dropProfileSnapshot(rollback)
   invalidatePluginInventory()
   log('插件安全模式：已恢复安全模式前的 Profile' + (saved ? '' : '（恢复记录未能保存）'))
-  const r = await restartDshForConsole()
+  const ownedStart = typeof profileOpStartDepth === 'number'
+  if (ownedStart) profileOpStartDepth++
+  let r
+  try { r = await restartDshForConsole() } finally { if (ownedStart) profileOpStartDepth-- }
   if (!saved) {
     Config.pluginSafeModeBackup = bak
     return { ok: false, error: 'Profile 已恢复，但恢复记录未能保存；重启后可能仍显示恢复入口' }
@@ -4950,6 +5125,7 @@ async function disableSuspectPlugins(npmList) {
   // 第一次隔离之前，而不是只退回上一轮。记录里的 disabled 取并集，卡片才能列全。
   const prior = Config.pluginQuarantine
   const reuse = !!(prior && prior.manifest && fs.existsSync(prior.manifest))
+    && !(prior.patchExisted === true && (!prior.patch || !fs.existsSync(prior.patch)))
   let manifestBak = reuse ? prior.manifest : ''
   let patchBak = reuse ? String(prior.patch || '') : ''
   let patchExisted = reuse ? prior.patchExisted : undefined
@@ -5056,7 +5232,10 @@ async function disableSuspectPlugins(npmList) {
   dropProfileSnapshot(rollback)
   invalidatePluginInventory()
   log(`插件隔离：本次停用冲突插件 ${disabled.length} 个（${disabled.join('、')}）；累计 ${preliminaryDisabled.length} 个；备份 ${manifestBak}`)
-  const r = await restartDshForConsole()
+  const ownedStart = typeof profileOpStartDepth === 'number'
+  if (ownedStart) profileOpStartDepth++
+  let r
+  try { r = await restartDshForConsole() } finally { if (ownedStart) profileOpStartDepth-- }
   const payload = {
     ok: true,
     backup: manifestBak,
@@ -5082,6 +5261,16 @@ async function restorePluginQuarantine() {
   if (q.patchExisted === true && (!q.patch || !fs.existsSync(q.patch))) {
     return { ok: false, error: '插件隔离补丁层备份已不存在：' + (q.patch || '(空路径)') }
   }
+  // 备份 .dsh-market/state.json 以便后续恢复失败时一起回滚，避免 reconcile 自动复活冲突插件
+  const marketStateFile = (typeof path !== 'undefined' && typeof DSH_PROFILE_DIR === 'string')
+    ? path.join(DSH_PROFILE_DIR, '.dsh-market', 'state.json')
+    : ''
+  let marketStateBackup = null
+  try { if (marketStateFile && fs.existsSync(marketStateFile)) marketStateBackup = fs.readFileSync(marketStateFile, 'utf8') } catch { marketStateBackup = null }
+  const restoreMarketState = () => {
+    if (marketStateBackup === null || !marketStateFile) return
+    try { fs.writeFileSync(marketStateFile, marketStateBackup, 'utf8') } catch { /* noop */ }
+  }
   // setEnabled(false) 会把「停用」写进 dshmarket 的 durable 状态；只拷回补丁层不够。
   // 先清 durable，任何一项失败都不动 Profile，并保留恢复记录供重试。
   const warnings = clearPersistedDisabledFor(q.disabled)
@@ -5090,6 +5279,7 @@ async function restorePluginQuarantine() {
   }
   let rollback = null
   try { rollback = takeProfileRollback('quarantine-restore') } catch (error) {
+    restoreMarketState()
     return { ok: false, error: '备份当前 Profile 失败，恢复未执行：' + ((error && error.message) || String(error)) }
   }
   try {
@@ -5097,6 +5287,7 @@ async function restorePluginQuarantine() {
   } catch (error) {
     let rollbackError = ''
     try { restoreProfileFiles(rollback) } catch (e) { rollbackError = (e && e.message) || String(e) }
+    restoreMarketState()
     if (rollbackError) {
       return {
         ok: false,
@@ -5113,7 +5304,10 @@ async function restorePluginQuarantine() {
   dropProfileSnapshot(rollback)
   invalidatePluginInventory()
   log('插件隔离：已恢复停用前的 Profile' + (saved ? '' : '（恢复记录未能保存）'))
-  const r = await restartDshForConsole()
+  const ownedStart = typeof profileOpStartDepth === 'number'
+  if (ownedStart) profileOpStartDepth++
+  let r
+  try { r = await restartDshForConsole() } finally { if (ownedStart) profileOpStartDepth-- }
   if (!saved) {
     Config.pluginQuarantine = q
     return { ok: false, error: 'Profile 已恢复，但恢复记录未能保存；重启后可能仍显示恢复入口' }
@@ -5291,7 +5485,7 @@ async function approveAndRetryPluginEnvFailures() {
   } finally {
     // 上面已经停过服务：无论批准成功与否都要把它叫回来。
     let started = false
-    try { started = await handleStart() } catch (e) { failed.push('DSH 服务启动失败：' + ((e && e.message) || String(e))) }
+    try { started = await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart()) } catch (e) { failed.push('DSH 服务启动失败：' + ((e && e.message) || String(e))) }
     if (started) {
       clearPendingPluginRestart() // 刚起的服务已经加载了这批安装结果，别再挂「立即重启」
       clearPluginReceipts()
@@ -5373,6 +5567,7 @@ async function checkManagedPluginUpdates(options) {
     if (force) {
       npmVersionCache.clear()
       npmVersionAttemptAt.clear()
+      if (market && typeof market.clearRecentVerified === 'function') market.clearRecentVerified()
       if (typeof npmVersionErrors !== 'undefined' && npmVersionErrors && typeof npmVersionErrors.clear === 'function') {
         npmVersionErrors.clear()
       }
@@ -5575,6 +5770,7 @@ async function updateAllManagedPlugins() {
   const failed = []
   let updated = 0
   let stopFailed = null
+  let stoppedService = false
   let skippedNames = []
   try {
     // 先强制把 npm 侧最新版补齐再挑目标：缓存未过期但上游刚发新版时也能立刻发现并更新，
@@ -5590,11 +5786,13 @@ async function updateAllManagedPlugins() {
     pluginInstallAllTarget = targets.length
     if (targets.length) {
       // 只在最开始停一次服务；之后的更新都在服务停止状态下进行
+      const wasRunning = typeof server !== 'undefined' && typeof server.running === 'function' && server.running()
       const stop = await stopServiceForPluginChange()
       if (!stop.ok) {
         stopFailed = stop.error
         log('[plugins] 一键更新中止：' + stop.error)
       } else {
+        stoppedService = wasRunning
         for (let i = 0; i < targets.length; i++) {
           const target = targets[i]
           pluginInstallAllCurrent = target.label
@@ -5641,6 +5839,10 @@ async function updateAllManagedPlugins() {
     return { ok: false, error: stopFailed, updated }
   }
   if (!updated) {
+    // 若前面停过服务但全部更新失败，必须把服务拉回来，避免把 DSH 留在死态
+    if (stoppedService && typeof server !== 'undefined' && !server.running() && typeof handleStart === 'function') {
+      try { await handleStart() } catch (e) { log('[plugins] 一键更新失败后恢复服务异常：' + ((e && e.message) || String(e))) }
+    }
     // 一个都没更新成：没有可更新的（正常收尾）、全失败了、或全被门禁挡着（要用户先授权）
     const blocked = skippedNames.length
       ? skippedNames.length + ' 个插件需先授权才能更新（在卡片上点「授权并更新到 vX」）：' + skippedNames.join('、')
@@ -5691,13 +5893,16 @@ function markPluginSetupPreparing(detail) {
 }
 
 function beginPluginSetupLive() {
+  const alreadyCancelling = pluginSetupMeta.cancelling === true
   const ctrl = new AbortController()
   pluginSetupAbort = ctrl
   pluginSetupMeta.preparing = false
   pluginSetupMeta.startedAt = Date.now()
-  pluginSetupMeta.detail = '正在检查插件版本与兼容性…'
-  pluginSetupMeta.cancelling = false
+  pluginSetupMeta.detail = alreadyCancelling ? '正在取消插件安装并启动 DSH…' : '正在检查插件版本与兼容性…'
+  pluginSetupMeta.cancelling = alreadyCancelling
   pluginSetupMeta.log = []
+  // 若用户在 preparing 阶段已点击「跳过并启动」，立刻触发 abort，不吞掉取消意图
+  if (alreadyCancelling) ctrl.abort()
   const onOutput = (line) => {
     const clean = String(line || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/gu, '').trim()
     if (!clean) return
@@ -5865,10 +6070,10 @@ function setPluginSetupChoice(choice, selectedIds) {
         if (choice === 'install') {
           // 服务尚未运行时先直接装预装插件再拉起 DSH，省掉“刚启动又立刻杀掉装插件”的无谓冷启动
           await maybeAutoInstallRecommendedPlugins()
-          if (!server.running() && !await handleStart()) {
+          if (!server.running() && !await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart())) {
             pluginSetup.error = pluginSetup.error || 'DSH 服务尚未就绪，请在控制台处理启动问题'
           }
-        } else if (!server.running() && !await handleStart()) {
+        } else if (!server.running() && !await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart())) {
           pluginSetup.error = 'DSH 服务尚未就绪，请在控制台处理启动问题'
         }
       } catch (error) { pluginSetup.error = error.message || String(error); log('plugins: 首装流程异常：' + pluginSetup.error) }
@@ -5892,6 +6097,26 @@ function notePluginAutoDeclined(id, declined) {
   if (declined) Config.pluginAutoDeclined[pid] = true
   else delete Config.pluginAutoDeclined[pid]
   try { saveConfig() } catch { /* noop */ }
+}
+
+/** DSH 安装期间后台预热预装插件的 npm 元数据：只读不写盘，失败静默，让插件批次直接复用零等待。 */
+async function prewarmPresetPluginVersions() {
+  if (SELF_TEST || Config.pluginSetupChoice === 'skip') return
+  try {
+    const pkgs = [...new Set(pluginSetupPlugins().map((p) => p && p.npm).filter(Boolean))]
+    if (!pkgs.length) return
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < pkgs.length) {
+        const pkg = pkgs[cursor++]
+        try { await resolveNpmVersion(pkg) } catch { /* 静默：正式安装前还会兜底检查 */ }
+      }
+    }
+    const limit = Math.min(4, pkgs.length)
+    const workers = []
+    for (let i = 0; i < limit; i++) workers.push(worker())
+    await Promise.all(workers)
+  } catch { /* noop */ }
 }
 
 /** 当前需要自动补装的推荐插件（纯判断，无副作用）。 */
@@ -6168,7 +6393,7 @@ async function runAutoInstallPlugins() {
     stopped = false // applyPluginChange 自己负责一次启动；不能因失败再重复启动
     const started = installed.length
       ? await applyPluginChange('install', '', { name: installed.join('、'), profile: market.PROFILE_NAME, logTag: 'plugins', label: '已装好的预装插件' })
-      : await handleStart() // 全失败或跳过只恢复基础服务，绝不发“插件已安装”的通知
+      : await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart()) // 全失败或跳过只恢复基础服务，绝不发“插件已安装”的通知
     if (!started) failed.push('插件安装已结束，但 DSH 启动失败，请查看控制台日志')
     if (failed.length) {
       log('plugins: 自动安装失败 ' + failed.join('；'))
@@ -6182,7 +6407,7 @@ async function runAutoInstallPlugins() {
   } finally {
     // 停服后的任何异常都必须收尾；预判/拿锁失败则不动服务。
     if (stopped) {
-      try { if (!await handleStart()) failed.push('DSH 服务恢复失败，请查看日志') }
+      try { if (!await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart())) failed.push('DSH 服务恢复失败，请查看日志') }
       catch (error) { failed.push('DSH 服务恢复失败：' + (error.message || String(error))) }
     }
     if (failed.length) pluginSetup.error = failed.join('；')
@@ -6257,20 +6482,24 @@ async function maybeRemoveRetiredPlugins() {
     return
   }
   retiredPluginCleanupRunning = true
+  const isExiting = () => typeof reallyExit !== 'undefined' && reallyExit
+  const deadline = Date.now() + 180 * 1000
+  while (Date.now() < deadline && !server.running() && !isExiting()) await sleep(1000)
+  if (isExiting()) { retiredPluginCleanupRunning = false; return }
   // 拿不到 profile 写锁就整次跳过，且不记账（记账会让"本版本已尝试过"成真，老插件就永远卸不掉）
   const releaseProfileOp = tryBeginBackgroundProfileOp('移除退役插件')
   if (!releaseProfileOp) { retiredPluginCleanupRunning = false; return }
+  let stoppedForCleanup = false
   try {
     retiredPluginCleanupTried = true
     log('plugins: 移除退役插件（' + targets.map((d) => d.name).join('、') + '）…')
-    // 与默认代装同一时序：等服务起来再动（改 profile 时不能有 dsh 进程在跑），最多等 3 分钟
-    const deadline = Date.now() + 180 * 1000
-    while (Date.now() < deadline && !server.running()) await sleep(1000)
+    const wasRunning = server.running()
     const stop = await stopServiceForPluginChange()
     if (!stop.ok) {
       log('plugins: 移除退役插件中止：' + stop.error)
       return
     }
+    stoppedForCleanup = wasRunning
     const removed = []
     const failed = []
     for (const d of targets) {
@@ -6291,6 +6520,7 @@ async function maybeRemoveRetiredPlugins() {
       return
     }
     if (removed.length) {
+      stoppedForCleanup = false
       await applyPluginChange('uninstall', '', {
         name: removed.join('、'),
         profile: market.PROFILE_NAME,
@@ -6303,6 +6533,9 @@ async function maybeRemoveRetiredPlugins() {
     try { saveConfig() } catch { /* noop */ }
     log('plugins: 退役插件已清理（' + (removed.length ? removed.join('、') : '无残留') + '）')
   } finally {
+    if (stoppedForCleanup && !server.running() && !isExiting() && typeof handleStart === 'function') {
+      try { await (typeof withOwnedProfileStart === 'function' ? withOwnedProfileStart(() => handleStart()) : handleStart()) } catch (e) { log('plugins: 退役插件清理中止后恢复服务失败：' + ((e && e.message) || String(e))) }
+    }
     retiredPluginCleanupRunning = false
     releaseProfileOp()
     broadcastState()
@@ -6363,11 +6596,11 @@ async function runNpmPluginAction(descriptor, action, opts = {}) {
       }
       await resolveNpmVersion(descriptor.npm)
     }
-    // 「授权并安装/更新」：先落盘豁免再装。授权失败就到此为止 —— 装下去必然被门禁再拒一次，
-    // 那次的失败会被归到"安装失败"，让用户以为是插件的问题。
+    // 「授权并安装/更新」：先落盘豁免再装，并把授予豁免的精确版本锁给安装调用（防 10 分钟 TOCTOU 漂移）。
     if (opts.grantExemption) {
       const granted = await grantVersionExemptionFor(descriptor.npm, targetVersion)
       if (!granted.ok) return granted
+      if (!targetVersion && granted.version) targetVersion = granted.version
     }
     const r = await market.installByName(descriptor.npm, {
       force: true,
@@ -6743,9 +6976,11 @@ function buildPluginCatalog(marketState, notes) {
     const busy = act || raw.busy || ''
     const busyText = act ? pluginBusyLabel(act) : (raw.busy === 'installing' ? '安装中…' : '卸载中…')
     const outdated = !!(raw.installed && installedVersion && latest)
-      && (semver.valid(installedVersion) && semver.valid(latest)
-        ? semver.lt(installedVersion, latest)
-        : installedVersion !== latest)
+      && (d.officialDsh
+        ? installedVersion !== latest
+        : (semver.valid(installedVersion) && semver.valid(latest)
+          ? semver.lt(installedVersion, latest)
+          : installedVersion !== latest))
     const disabled = !!raw.installed && pluginSwitch.isDisabled(d.npm)
     const toggle = !!raw.installed && pluginSwitch.canToggle(d.npm)
     // 门禁预判：判的是"即将装的那一版"（latest）在运行中的 dsh 下会不会被拒。
@@ -6806,7 +7041,8 @@ function buildPluginCatalog(marketState, notes) {
       activation: activationText(d.npm),
       lastChange: pluginReceiptText(raw),
       autoInstall: autoOn,
-      tags: pluginTagsOf({ preset: !!d.autoInstall, official: !!d.official, autoInstall: autoOn }),
+      // 官方实验包（officialDsh）即使误留 official 标记也不挂「官方推荐」
+      tags: pluginTagsOf({ preset: !!d.autoInstall, official: !d.officialDsh && !!d.official, autoInstall: autoOn }),
       toggleAction: toggle ? 'toggle' : '', // 装/卸走下方按钮；开关走 user patch layer 的真实启停
       status,
       actions,
@@ -6982,7 +7218,9 @@ async function switchToSuggestedPort(port) {
   applyRuntimePort()
   server.blockedReason = ''
   server.suggestedPort = 0
+  webLoadTabs('start')
   await handleStart()
+  if (!server.running()) void refreshWebUiPhase()
   broadcastState()
   if (server.running() && consoleIsOpen()) hideConsole()
   return true
@@ -7220,7 +7458,7 @@ function notifyConsoleVisible() {
 function showConsole(page) {
   stopFlash()
   if (!webWin || webWin.isDestroyed()) {
-    openWebUi({ console: true, consolePage: page || 'main', loading: true, loadingReason: 'offline' })
+    openWebUi({ console: true, consolePage: page || 'main', loading: true, loadingReason: reasonForPhase(servicePhase()) })
     return
   }
   if (webWin.isMinimized()) webWin.restore()
@@ -7278,11 +7516,15 @@ function updateStateSnapshot() {
       errorKind: launcher.errorKind || '',
       errorHint: launcher.errorHint || '',
     },
+    zoom: Config.consoleZoom,
     dsh: {
       current: (envReport && envReport.dsh && envReport.dsh.version) || '',
       latest: dsh.latest || '',
       status: dsh.status || 'idle',
+      kind: dsh.kind || (envReport && envReport.dsh && envReport.dsh.kind) || '',
       channel: dsh.channel || '',
+      latestTag: dsh.latestTag || '',
+      pluginCompat: dshPluginCompat(),
       error: dsh.error || '',
       // 就绪程度决定"点击后大概多久"（更新窗口与控制台 tooltip 共用同一份口径）
       prewarmed: !!dsh.prewarmed,
@@ -7330,9 +7572,26 @@ function showUpdateWindow() {
   updateWindowHandle.show()
   pushUpdateState()
   // 窗口刚创建时页面还在加载，首帧可能拿到空状态；加载完成后补推一次，保证一打开就有版本号
+  // 同时为更新窗口挂齐本地导航守卫、外链拦截、右键菜单与缩放同步（只挂一次）。
   const target = updateWindowHandle.window()
   if (target) {
     const wc = target.webContents
+    if (!wc.__dshlUpdateHardened) {
+      wc.__dshlUpdateHardened = true
+      guardChromeNavigation(wc, 'update')
+      attachContextMenu(wc)
+      try {
+        wc.setWindowOpenHandler(({ url }) => {
+          if (/^https?:\/\//i.test(String(url || ''))) {
+            try { void shell.openExternal(url) } catch { /* noop */ }
+          }
+          return { action: 'deny' }
+        })
+      } catch { /* noop */ }
+      wc.on('did-finish-load', () => {
+        try { wc.setZoomFactor(Config.consoleZoom / 100) } catch { /* noop */ }
+      })
+    }
     const onceReady = () => {
       setTimeout(() => pushUpdateState(), 120)
     }
@@ -7410,7 +7669,12 @@ function applyUiZoom(z, overlayWc) {
     try { wc.setZoomFactor(pct / 100) } catch { /* noop */ }
     if (!first) first = wc
   }
-  showWebZoomOverlay(overlayWc || first)
+  const updWin = updateWindowHandle && updateWindowHandle.window()
+  if (updWin && !updWin.isDestroyed()) {
+    try { updWin.webContents.setZoomFactor(pct / 100) } catch { /* noop */ }
+  }
+  const consoleWc = consoleIsOpen() && consoleSurfaceHandle && consoleSurfaceHandle.view() && consoleSurfaceHandle.view().webContents
+  showWebZoomOverlay(overlayWc || consoleWc || first)
   webLayout() // 标题栏高度跟当前可见侧（同值）同比放大/缩小
   saveConfig() // 用户设置持久化：重启后仍保持该缩放
   return pct
@@ -7494,6 +7758,7 @@ function injectFindBar(tab, initialQuery) {
       if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
       var css = [
         '#__dshFindBar{--dshl-find-bg:rgba(255,255,255,.98);--dshl-find-text:#202124;--dshl-find-border:rgba(0,0,0,.14);--dshl-find-shadow:0 8px 24px rgba(0,0,0,.18);--dshl-find-input-bg:#F1F3F4;--dshl-find-input-text:#202124;--dshl-find-input-border:rgba(0,0,0,.16);--dshl-find-focus:#1A73E8;--dshl-find-focus-ring:rgba(26,115,232,.24);--dshl-find-count:#5F6368;--dshl-find-hover:rgba(0,0,0,.07);--dshl-find-active:rgba(0,0,0,.12);position:fixed;top:46px;right:10px;z-index:2147483647;box-sizing:border-box;width:min(420px,calc(100vw - 20px));display:none;align-items:center;gap:6px;padding:6px;background:var(--dshl-find-bg);color:var(--dshl-find-text);border:1px solid var(--dshl-find-border);border-radius:10px;box-shadow:var(--dshl-find-shadow);font:13px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}',
+        'body[data-ds-dark-theme] #__dshFindBar,html[data-ds-theme-source="dark"] #__dshFindBar,html[data-theme="dark"] #__dshFindBar{--dshl-find-bg:rgba(32,33,36,.98);--dshl-find-text:#E8EAED;--dshl-find-border:rgba(255,255,255,.15);--dshl-find-shadow:0 8px 24px rgba(0,0,0,.32);--dshl-find-input-bg:#303134;--dshl-find-input-text:#F1F3F4;--dshl-find-input-border:rgba(255,255,255,.16);--dshl-find-focus:#8AB4F8;--dshl-find-focus-ring:rgba(138,180,248,.28);--dshl-find-count:#BDC1C6;--dshl-find-hover:rgba(255,255,255,.1);--dshl-find-active:rgba(255,255,255,.16);}',
         '@media (prefers-color-scheme: dark){#__dshFindBar{--dshl-find-bg:rgba(32,33,36,.98);--dshl-find-text:#E8EAED;--dshl-find-border:rgba(255,255,255,.15);--dshl-find-shadow:0 8px 24px rgba(0,0,0,.32);--dshl-find-input-bg:#303134;--dshl-find-input-text:#F1F3F4;--dshl-find-input-border:rgba(255,255,255,.16);--dshl-find-focus:#8AB4F8;--dshl-find-focus-ring:rgba(138,180,248,.28);--dshl-find-count:#BDC1C6;--dshl-find-hover:rgba(255,255,255,.1);--dshl-find-active:rgba(255,255,255,.16);}}',
         '#__dshFindBar.show{display:flex;}',
         '#__dshFindInput{flex:1;min-width:70px;height:28px;box-sizing:border-box;padding:0 9px;border:1px solid var(--dshl-find-input-border);border-radius:7px;outline:none;background:var(--dshl-find-input-bg);color:var(--dshl-find-input-text);font:13px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}',
@@ -7503,7 +7768,7 @@ function injectFindBar(tab, initialQuery) {
         '#__dshFindBar button{width:26px;height:26px;flex:none;padding:0;border:none;border-radius:7px;background:transparent;color:var(--dshl-find-text);font:18px/1 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;cursor:pointer;}',
         '#__dshFindBar button:hover{background:var(--dshl-find-hover);}',
         '#__dshFindBar button:active{background:var(--dshl-find-active);}',
-        '::highlight(dshl-find-all){background:#FFE082;color:inherit;}',
+        '::highlight(dshl-find-all){background:#FFE082;color:#111;}',
         '::highlight(dshl-find-current){background:#FF9800;color:#111;}'
       ].join('');
       var style = document.createElement('style'); style.id = '__dshFindStyle'; style.textContent = css;
@@ -7521,7 +7786,7 @@ function injectFindBar(tab, initialQuery) {
       root.appendChild(input); root.appendChild(count); root.appendChild(prev); root.appendChild(next); root.appendChild(close);
       var host = document.documentElement || document.body;
       host.appendChild(style); host.appendChild(root);
-      var state = { index: null, indexDirty: true, dirtySeq: 0, building: false, waiters: [], query: '', matches: [], active: -1, observer: null };
+      var state = { index: null, indexDirty: true, dirtySeq: 0, indexedSeq: -1, building: false, buildTimer: 0, buildToken: 0, waiters: [], query: '', matches: [], active: -1, observer: null };
       var inputTimer = 0;
       var emit = function(action, payload) { try { window.browserBridge.findCommand(action, payload || {}); } catch (e) {} };
       var setResult = function(active, matches) {
@@ -7537,27 +7802,36 @@ function injectFindBar(tab, initialQuery) {
         } catch (e) {}
       };
       var toRange = function(match) {
-        var entries = state.index && state.index.entries;
-        if (!entries || !entries.length) return null;
-        var findEntry = function(offset) {
-          var lo = 0, hi = entries.length - 1;
-          while (lo <= hi) {
-            var mid = (lo + hi) >> 1, it = entries[mid];
-            if (offset < it.start) hi = mid - 1;
-            else if (offset >= it.end) lo = mid + 1;
-            else return it;
-          }
-          return null;
-        };
-        var startEntry = findEntry(match.start);
-        var endEntry = findEntry(Math.max(match.start, match.end - 1));
-        if (!startEntry || !endEntry) return null;
-        var range = document.createRange();
-        range.setStart(startEntry.node, match.start - startEntry.start);
-        range.setEnd(endEntry.node, match.end - endEntry.start);
-        return range;
+        try {
+          if (!match) return null;
+          var entries = state.index && state.index.entries;
+          if (!entries || !entries.length) return null;
+          var findEntry = function(offset) {
+            var lo = 0, hi = entries.length - 1;
+            while (lo <= hi) {
+              var mid = (lo + hi) >> 1, it = entries[mid];
+              if (offset < it.start) hi = mid - 1;
+              else if (offset >= it.end) lo = mid + 1;
+              else return it;
+            }
+            return null;
+          };
+          var startEntry = findEntry(match.start);
+          var endEntry = findEntry(Math.max(match.start, match.end - 1));
+          if (!startEntry || !endEntry || !startEntry.node.isConnected || !endEntry.node.isConnected) return null;
+          var sOff = match.start - startEntry.start;
+          var eOff = match.end - endEntry.start;
+          var sLen = (startEntry.node.nodeValue || '').length;
+          var eLen = (endEntry.node.nodeValue || '').length;
+          if (sOff < 0 || sOff > sLen || eOff < 0 || eOff > eLen) return null;
+          var range = document.createRange();
+          range.setStart(startEntry.node, sOff);
+          range.setEnd(endEntry.node, eOff);
+          return range;
+        } catch (e) { return null; }
       };
       var applyHighlights = function() {
+        clearHighlights();
         if (!window.Highlight || !window.CSS || !CSS.highlights || !state.index || !state.matches.length) return;
         try {
           var limit = Math.min(state.matches.length, 800), ranges = [];
@@ -7571,16 +7845,20 @@ function injectFindBar(tab, initialQuery) {
         } catch (e) {}
       };
       var scrollToMatch = function(match) {
-        var range = toRange(match);
-        if (!range || !range.startContainer || !range.startContainer.parentElement) return;
-        try { range.startContainer.parentElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' }); } catch (e) {}
+        try {
+          var range = toRange(match);
+          if (!range || !range.startContainer || !range.startContainer.parentElement) return;
+          range.startContainer.parentElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+        } catch (e) {}
       };
+      var BLOCK_SEL = 'p,div,li,tr,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,section,article,header,footer,aside,dt,dd';
       var ensureIndex = function(done) {
         if (state.index && !state.indexDirty) { done(); return; }
         if (state.building) { state.waiters = [done]; return; }
         state.building = true;
         state.waiters = [done];
         var buildSeq = state.dirtySeq;
+        var token = ++state.buildToken;
         var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
           acceptNode: function(node) {
             var text = node.nodeValue || '';
@@ -7595,28 +7873,38 @@ function injectFindBar(tab, initialQuery) {
             return NodeFilter.FILTER_ACCEPT;
           }
         });
-        var parts = [], entries = [], pos = 0;
+        var parts = [], entries = [], pos = 0, prevBlock = null, prevEndsWs = true;
         var finish = function() {
+          if (token !== state.buildToken) return;
           var raw = parts.join('');
           state.index = { text: raw.toLowerCase(), entries: entries };
+          state.indexedSeq = buildSeq;
           state.indexDirty = state.dirtySeq !== buildSeq;
           state.building = false;
+          state.buildTimer = 0;
           var waiters = state.waiters;
           state.waiters = [];
           for (var i = 0; i < waiters.length; i++) { try { waiters[i](); } catch (e) {} }
         };
         var step = function() {
+          if (token !== state.buildToken) return;
           var deadline = performance.now() + 8;
           var node;
           while ((node = walker.nextNode())) {
             var text = node.nodeValue || '';
+            var parent = node.parentElement;
+            var curBlock = (parent && typeof parent.closest === 'function' && parent.closest(BLOCK_SEL)) || parent;
+            if (pos > 0 && curBlock !== prevBlock && !prevEndsWs && !/^\\s/.test(text)) {
+              parts.push(' ');
+              pos += 1;
+            }
             var start = pos;
             parts.push(text);
             entries.push({ node: node, start: start, end: start + text.length });
             pos += text.length;
-            parts.push(' ');
-            pos += 1;
-            if (performance.now() >= deadline) { setTimeout(step, 0); return; }
+            prevBlock = curBlock;
+            prevEndsWs = /\\s$/.test(text);
+            if (performance.now() >= deadline) { state.buildTimer = setTimeout(step, 0); return; }
           }
           finish();
         };
@@ -7629,9 +7917,9 @@ function injectFindBar(tab, initialQuery) {
         ensureIndex(function() {
           var needle = query.replace(/\\s+/g, ' ').trim().toLowerCase();
           if (!needle) { state.matches = []; state.active = -1; clearHighlights(); setResult(0, 0); return; }
-          if (state.query !== needle || state.indexDirty) {
+          if (state.query !== needle || state.searchedSeq !== state.indexedSeq) {
             state.query = needle;
-            state.indexDirty = false;
+            state.searchedSeq = state.indexedSeq;
             state.matches = [];
             var from = 0;
             while (state.matches.length < 20000) {
@@ -7676,6 +7964,7 @@ function injectFindBar(tab, initialQuery) {
       input.addEventListener('focus', function() { emit('focus', { focused: true }); });
       input.addEventListener('blur', function() { emit('focus', { focused: false }); });
       input.addEventListener('keydown', function(e) {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') {
           e.preventDefault(); e.stopPropagation(); runSearch(!e.shiftKey);
         } else if (e.key === 'Escape') {
@@ -7704,6 +7993,8 @@ function injectFindBar(tab, initialQuery) {
       };
       window.__dshFindClose = function() {
         clearTimeout(inputTimer); inputTimer = 0;
+        clearTimeout(state.buildTimer); state.buildTimer = 0;
+        state.buildToken++; state.building = false; state.waiters = [];
         root.classList.remove('show'); clearHighlights();
         state.matches = []; state.active = -1; count.textContent = '';
         if (state.observer) { state.observer.disconnect(); state.observer = null; }
@@ -7951,6 +8242,7 @@ function webTitlebarHeight() {
   return Math.round(WEB_TAB_H * zoom / 100)
 }
 
+let webMountedViews = []
 function webLayout() {
   if (!webWin || webWin.isDestroyed()) return
   // 最小化过渡期内容尺寸退化为 0×0：跳过本次布局，恢复后由 show/restore 事件重排，
@@ -7960,40 +8252,61 @@ function webLayout() {
   if (W <= 0 || H <= 0) return
   const top = webTitlebarHeight()
   const availH = Math.max(0, H - top)
-  for (const t of webTabs) {
-    if (!t.view) continue
-    try { webWin.contentView.removeChildView(t.view) } catch { /* noop */ }
-  }
-  // 控制台只覆盖标题栏以下区域；DSH 标签视图保持存活，仅从合成器摘除。
   const consoleView = consoleSurfaceHandle ? consoleSurfaceHandle.view() : null
-  if (consoleView) {
-    try { webWin.contentView.removeChildView(consoleView) } catch { /* noop */ }
-  }
+  const desired = []
   if (consoleIsOpen() && consoleView) {
     consoleView.setBounds({ x: 0, y: top, width: W, height: availH })
-    webWin.contentView.addChildView(consoleView)
-    webPushState()
-    return
-  }
-  const left = webTabs.find((t) => t.id === webActiveId)
-  if (left) {
-    const right = webSplitOn ? webTabs.find((t) => t.id === webRightId && t.id !== webActiveId) : null
-    if (right) {
-      const lw = Math.max(0, Math.round(W * webSplitRatio) - Math.round(WEB_DIVIDER_W / 2))
-      const rx = Math.round(W * webSplitRatio) + Math.round(WEB_DIVIDER_W / 2)
-      left.view.setBounds({ x: 0, y: top, width: lw, height: availH })
-      right.view.setBounds({ x: rx, y: top, width: Math.max(0, W - rx), height: availH })
-      webWin.contentView.addChildView(left.view)
-      webWin.contentView.addChildView(right.view)
-    } else {
-      left.view.setBounds({ x: 0, y: top, width: W, height: availH })
-      webWin.contentView.addChildView(left.view)
+    desired.push(consoleView)
+  } else {
+    const left = webTabs.find((t) => t.id === webActiveId)
+    if (left) {
+      const right = webSplitOn ? webTabs.find((t) => t.id === webRightId && t.id !== webActiveId) : null
+      if (right) {
+        const lw = Math.max(0, Math.round(W * webSplitRatio) - Math.round(WEB_DIVIDER_W / 2))
+        const rx = Math.round(W * webSplitRatio) + Math.round(WEB_DIVIDER_W / 2)
+        left.view.setBounds({ x: 0, y: top, width: lw, height: availH })
+        right.view.setBounds({ x: rx, y: top, width: Math.max(0, W - rx), height: availH })
+        desired.push(left.view, right.view)
+      } else {
+        left.view.setBounds({ x: 0, y: top, width: W, height: availH })
+        desired.push(left.view)
+      }
     }
   }
+  const sameOrder = desired.length === webMountedViews.length && desired.every((v, i) => v === webMountedViews[i])
+  if (!sameOrder) {
+    for (const v of webMountedViews) {
+      try { webWin.contentView.removeChildView(v) } catch { /* noop */ }
+    }
+    for (const t of webTabs) {
+      if (t.view && !desired.includes(t.view)) {
+        try { webWin.contentView.removeChildView(t.view) } catch { /* noop */ }
+      }
+    }
+    if (consoleView && !desired.includes(consoleView)) {
+      try { webWin.contentView.removeChildView(consoleView) } catch { /* noop */ }
+    }
+    for (const v of desired) {
+      try { webWin.contentView.addChildView(v) } catch { /* noop */ }
+    }
+    webMountedViews = desired
+  }
   webPushState()
-  refreshPaneOverlays()
+  if (!(consoleIsOpen() && consoleView)) refreshPaneOverlays()
 }
 
+function compactPlanJson(plan) {
+  const safe = Object.assign({}, plan)
+  if (typeof safe.detail === 'string' && safe.detail.length > 400) safe.detail = safe.detail.slice(0, 400) + '…'
+  if (typeof safe.sub === 'string' && safe.sub.length > 300) safe.sub = safe.sub.slice(0, 300) + '…'
+  if (typeof safe.blocked === 'string' && safe.blocked.length > 300) safe.blocked = safe.blocked.slice(0, 300) + '…'
+  if (typeof safe.title === 'string' && safe.title.length > 120) safe.title = safe.title.slice(0, 120) + '…'
+  const out = JSON.stringify(safe)
+  if (out.length <= 1500) return out
+  // 极端情况（非预期长字段）再收缩 detail，始终保持合法 JSON，绝不截断序列化串
+  if (typeof safe.detail === 'string') safe.detail = safe.detail.slice(0, 120) + '…'
+  return JSON.stringify(safe)
+}
 // 服务状态说明页（白屏自愈 / 启动中 / 重启中 / 未启动 / 端口被占用）：文案随服务阶段生成，pane=标签 id 供页内按钮回传
 function loadingUrl(reason, tabId, extra) {
   let q = `reason=${reason}&pane=${tabId || ''}`
@@ -8004,8 +8317,8 @@ function loadingUrl(reason, tabId, extra) {
   const loadingTheme = dshResolvedTheme()
   if (loadingTheme === 'light' || loadingTheme === 'dark') q += '&theme=' + loadingTheme
   // 恢复界面：标题/副文案/主次动作整包交给说明页，避免"文案在主进程、按钮在页面"两处各写一半。
-  // 长度上限是**失败**时也必须有界：detail 里可能是一整行插件树报错。
-  if (extra && extra.plan && extra.plan.reason) q += '&plan=' + encodeURIComponent(JSON.stringify(extra.plan).slice(0, 1500))
+  // 在序列化之前按字段截断，绝不直接截断 JSON 字符串（否则 JSON.parse 必然失败，按钮消失）。
+  if (extra && extra.plan && extra.plan.reason) q += '&plan=' + encodeURIComponent(compactPlanJson(extra.plan))
   return `${pathToFileURL(path.join(WWWROOT, 'loading.html')).href}?${q}`
 }
 function reasonForPhase(phase) {
@@ -8109,11 +8422,19 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
     try { child.hide() } catch { /* noop */ }
     try { child.setSkipTaskbar(true) } catch { /* noop */ }
     const childWc = child.webContents
+    // 禁止隐藏授权弹窗再派生嵌套窗口，并加 60s 回收超时防止登录取消后永久泄漏隐藏窗
+    try { childWc.setWindowOpenHandler(() => ({ action: 'deny' })) } catch { /* noop */ }
+    const expireTimer = setTimeout(() => {
+      try { if (!child.isDestroyed()) child.destroy() } catch { /* noop */ }
+    }, 60 * 1000)
+    if (typeof expireTimer.unref === 'function') expireTimer.unref()
+    child.once('closed', () => clearTimeout(expireTimer))
     const handOffToBrowser = (event, targetUrl) => {
-      if (!/^https?:\/\//i.test(String(targetUrl || ''))) return
       event.preventDefault()
-      try { shell.openExternal(targetUrl) } catch { /* noop */ }
-      try { log('external auth link handed to system browser: ' + new URL(targetUrl).host) } catch { /* noop */ }
+      if (/^https?:\/\//i.test(String(targetUrl || ''))) {
+        try { shell.openExternal(targetUrl) } catch { /* noop */ }
+        try { log('external auth link handed to system browser: ' + new URL(targetUrl).host) } catch { /* noop */ }
+      }
       try { child.destroy() } catch { /* noop */ }
     }
     childWc.on('will-navigate', handOffToBrowser)
@@ -8127,10 +8448,14 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
     // 点下面的页面内容也算"点别处"：通知窗口壳收起侧栏里展开的「⋯」动作组
     try { if (webWin && !webWin.isDestroyed()) webWin.webContents.send('browser:page-focused') } catch { /* noop */ }
   })
-  // 页面开始导航后 DOM 与旧搜索请求都会失效；让下一次 Ctrl+F 在新文档重新注入查找条。
+  // 页面开始导航或渲染进程崩溃后，查找条与桌面壳录键态都会失效，统一复位避免快捷键锁死
   wc.on('did-start-loading', () => {
     tab.findOpen = false
     tab.findInputFocused = false
+    try { desktopShell.resetRecording() } catch { /* noop */ }
+  })
+  wc.on('render-process-gone', () => {
+    try { desktopShell.resetRecording() } catch { /* noop */ }
   })
   // 加载失败（服务未起/端口不通）→ 标记白屏，并立即换成"服务状态说明页"（文字说明 + 当前页刷新按钮），
   // 服务就绪后 refreshWebUiOnReady 会自动切回真实页面；自检模式保持原逻辑（检查空白页）
@@ -8164,7 +8489,7 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
     // authPending 时页面只会是 401 凭据页，不算应用真的可用。
     if (!SELF_TEST) {
       const loaded = (() => { try { return wc.getURL() || '' } catch { return '' } })()
-      if (loaded.startsWith(WEB_URL) && !server.authPending) {
+      if (trust.isDshAppUrl(loaded, WEB_URL) && !server.authPending) {
         maybeCaptureHealthy('page-loaded')
       }
     }
@@ -8175,13 +8500,13 @@ function webCreateTab(targetUrl, targetTitle, opts = {}) {
     // 双语 HTML 文档，正文既不短于 300 字也不含旧版裸 401 的英文字样，读内文识别必然漏判。
     {
       const url = wc.getURL() || ''
-      if ((url.startsWith(WEB_URL) || url === WEB_URL) && !url.includes('token=')) {
+      if (trust.isDshAppUrl(url, WEB_URL) && !url.includes('token=')) {
         void sessionNeedsAuth(wc.session)
           .then((needsAuth) => {
             if (wc.isDestroyed()) return
             if (needsAuth !== true) {
               // 200 = 页面能正常打开：清掉 authPending，避免控制台/说明页继续误导
-              if (needsAuth === false && server.authPending && (wc.getURL() || '').startsWith(WEB_URL)) {
+              if (needsAuth === false && server.authPending && trust.isDshAppUrl(wc.getURL() || '', WEB_URL)) {
                 server.authPending = false
                 server.tokenPending = false
                 log('页面已能正常加载：清除 authPending')
@@ -8384,7 +8709,9 @@ function webCloseTab(id) {
   if (idx < 0) return
   const tab = webTabs[idx]
   webTabs.splice(idx, 1)
+  try { desktopShell.resetRecording() } catch { /* noop */ }
   try { if (webWin && !webWin.isDestroyed()) webWin.contentView.removeChildView(tab.view) } catch { /* noop */ }
+  webMountedViews = webMountedViews.filter((v) => v !== tab.view)
   try { tab.view.webContents.close() } catch { /* noop */ }
   if (webRightId === id) webRightId = null
   if (webActiveId === id) webActiveId = webTabs.length ? (webTabs[idx - 1] || webTabs[0]).id : null
@@ -8477,8 +8804,11 @@ async function webReloadPane(id) {
     return
   }
   // 服务没在跑 → 走统一启动入口（幂等；服务已在运行则直接返回，不打断会话）。
-  // 若端口被占/环境未就绪，handleStart 会置 blockedReason / startWhenReady，控制台可据此处理。
-  if (!server.running()) await handleStart()
+  // 先切到「正在启动」说明页给出即时反馈；若端口被占/环境未就绪，handleStart 会置 blockedReason / startWhenReady。
+  if (!server.running()) {
+    try { wc.loadURL(loadingUrl('start', tab.id, loadingParams())) } catch { /* noop */ }
+    await handleStart()
+  }
   const phase = servicePhase()
   // 就绪 → 真实页面；未就绪 → 状态说明页（说明 + 刷新按钮）；自检模式保持原逻辑
   const url = (SELF_TEST || phase === 'ready') ? uiUrl() : loadingUrl(reasonForPhase(phase), tab.id, loadingParams())
@@ -8499,29 +8829,37 @@ function webCloseFocused() {
 
 // ---------- 独立窗口几何持久化（尺寸/位置/最大化，重启后恢复） ----------
 function saveWebWindowState() {
-  if (!webWin || webWin.isDestroyed()) return
+  if (!webWin || webWin.isDestroyed()) return false
   try {
-    // 最大化/最小化时 getSize 返回的不是"常规尺寸"，只记最大化标志，不覆盖已存的正常尺寸
-    if (webWin.isMaximized() || webWin.isMinimized()) {
-      Config.webWindowMaximized = webWin.isMaximized()
-      return
+    // 最小化时绝不改写 webWindowMaximized 或常规尺寸（否则最大化→最小化→退出会丢掉最大化标记）
+    if (webWin.isMinimized()) return false
+    if (webWin.isMaximized()) {
+      const changed = Config.webWindowMaximized !== true
+      Config.webWindowMaximized = true
+      return changed
     }
     const [w, h] = webWin.getSize()
     const [x, y] = webWin.getPosition()
     if (w >= 640 && h >= 480) {
+      const changed = Config.webWindowWidth !== w || Config.webWindowHeight !== h
+        || Config.webWindowX !== x || Config.webWindowY !== y || Config.webWindowMaximized !== false
       Config.webWindowWidth = w
       Config.webWindowHeight = h
       Config.webWindowX = x
       Config.webWindowY = y
       Config.webWindowMaximized = false
+      return changed
     }
   } catch { /* noop */ }
+  return false
 }
 
 let webStateSaveTimer = null
 function scheduleSaveWebWindowState() {
   clearTimeout(webStateSaveTimer)
-  webStateSaveTimer = setTimeout(saveWebWindowState, 500) // resize/move 事件密集，防抖后落盘
+  webStateSaveTimer = setTimeout(() => {
+    if (saveWebWindowState()) saveConfig()
+  }, 500) // resize/move 事件密集，防抖后落盘
 }
 
 function openWebUi(opts = {}) {
@@ -8685,6 +9023,7 @@ function openWebUi(opts = {}) {
     updateWindowHandle = null
     webWin = null
     webTabs = []
+    webMountedViews = []
     webActiveId = null
     webRightId = null
     webFocusedId = null
@@ -8859,8 +9198,13 @@ function stateJson() {
     // 稳定性状态（控制台"上次未正常退出/已回退配置"提示用）
     lastExit: runGuardHandle ? (runGuardHandle.previousRun ? 'crashed' : 'clean') : 'unknown',
     lastCrashAt: (runGuardHandle && runGuardHandle.previousRun && runGuardHandle.previousRun.startedAt) || '',
-    // 是否还要展示崩溃提示：该次崩溃已被用户"知道了/关闭"过就不再重复打扰
-    crashNotice: !!(runGuardHandle && runGuardHandle.previousRun && runGuardHandle.previousRun.startedAt !== Config.crashNoticeDismissed),
+    // 是否还要展示崩溃提示：该次崩溃已被用户"知道了/关闭"过就不再重复打扰（不可读 marker 用固定哨兵）
+    crashNotice: (() => {
+      const prev = runGuardHandle && runGuardHandle.previousRun
+      if (!prev) return false
+      const key = prev.startedAt || (prev.unreadable ? 'unreadable' : '')
+      return !!key && key !== Config.crashNoticeDismissed
+    })(),
     crashStreak: Config.crashStreak,
     crashSeverity: crashNoticeSeverity(),
     recoveredAt: lastRecoveryAt || '',
@@ -8986,60 +9330,74 @@ function clearStaleNotify() {
 // 非自有世代（认领的自重启后继 / 接管的外部实例）看护状态：连续负样本计数 + 持有者复核节流
 let trackedDownTicks = 0
 let ownerCheckTicks = 0
+let watchTrackedInFlight = false
 
 async function watchTrackedService() {
-  const trackedPid = server.claimed() ? server.claimedPid : server.adoptedPid
-  const up = server.claimed() ? server.claimedAlive : server.adoptedAlive
-  if (await portOpen()) {
-    trackedDownTicks = 0
-    if (!up) {
-      if (server.claimed()) server.claimedAlive = true
-      else server.adoptedAlive = true
-      log(`服务重新在线（PID ${trackedPid}）`)
-      void refreshWebUiOnReady() // 错误页/空白页需要一次补拉
-      void refreshDesktopShellGate('watchdog-online')
-      broadcastState()
-    }
-    // 端口有应答 ≠ 应答者还是原来那个进程：定期复核持有者，否则认领状态会悄悄失真
-    if (++ownerCheckTicks >= OWNER_VERIFY_EVERY_TICKS) {
-      ownerCheckTicks = 0
-      const listener = await findListenPid()
-      if (listener && trackedPid && listener !== trackedPid) {
-        log(`端口持有者已变化（PID ${trackedPid} → ${listener}），重新裁决`)
-        lifecycle.emit('service.handover', { fromPid: trackedPid, toPid: listener, verdict: 'recheck', source: 'watchdog', port: PORT, elapsedMs: 0 })
-        server.settling = false
-        if (server.claimed()) clearClaimed()
-        else { server.adoptedPid = 0; server.adoptedAlive = false }
-        void runHandover(trackedPid, null, null)
+  if (watchTrackedInFlight || reallyExit) return
+  watchTrackedInFlight = true
+  try {
+    const trackedPid = server.claimed() ? server.claimedPid : server.adoptedPid
+    const up = server.claimed() ? server.claimedAlive : server.adoptedAlive
+    if (await portOpen()) {
+      trackedDownTicks = 0
+      if (!up) {
+        if (server.claimed()) server.claimedAlive = true
+        else server.adoptedAlive = true
+        log(`服务重新在线（PID ${trackedPid}）`)
+        void refreshWebUiOnReady() // 错误页/空白页需要一次补拉
+        void refreshDesktopShellGate('watchdog-online')
+        broadcastState()
       }
+      // 端口有应答 ≠ 应答者还是原来那个进程：定期复核持有者，否则认领状态会悄悄失真
+      if (++ownerCheckTicks >= OWNER_VERIFY_EVERY_TICKS) {
+        ownerCheckTicks = 0
+        const listener = await findListenPid()
+        if (listener && trackedPid && listener !== trackedPid) {
+          log(`端口持有者已变化（PID ${trackedPid} → ${listener}），重新裁决`)
+          lifecycle.emit('service.handover', { fromPid: trackedPid, toPid: listener, verdict: 'recheck', source: 'watchdog', port: PORT, elapsedMs: 0 })
+          server.settling = false
+          if (server.claimed()) clearClaimed()
+          else { server.adoptedPid = 0; server.adoptedAlive = false }
+          server.handoverPromise = runHandover(trackedPid, null, null).catch((err) => {
+            server.settling = false
+            server.settlingServing = false
+            log('watchdog handover recheck failed: ' + (err && err.message ? err.message : String(err)))
+          })
+        }
+      }
+      return
     }
-    return
-  }
-  // 端口没人应答：先分清"还在交接/正在 bind"与"真的没了"
-  const listener = await findListenPid()
-  if (listener && listener !== trackedPid) {
-    trackedDownTicks = 0
-    server.settling = false
-    if (server.claimed()) clearClaimed()
+    // 端口没人应答：先分清"还在交接/正在 bind"与"真的没了"
+    const listener = await findListenPid()
+    if (listener && listener !== trackedPid) {
+      trackedDownTicks = 0
+      server.settling = false
+      if (server.claimed()) clearClaimed()
+      else { server.adoptedPid = 0; server.adoptedAlive = false }
+      server.handoverPromise = runHandover(trackedPid, null, null).catch((err) => {
+        server.settling = false
+        server.settlingServing = false
+        log('watchdog handover switch failed: ' + (err && err.message ? err.message : String(err)))
+      })
+      return
+    }
+    if (!handover.shouldDeclareGone({ downStreak: ++trackedDownTicks, tickMs: TRACK_WATCHDOG_MS, confirmMs: ADOPT_DOWN_CONFIRM_MS })) return
+    if (!up) return // 早已判定消失，不重复通知
+    if (server.claimed()) { clearClaimed(); server.handoverPromise = null }
     else { server.adoptedPid = 0; server.adoptedAlive = false }
-    void runHandover(trackedPid, null, null)
-    return
+    trackedDownTicks = 0
+    void refreshDesktopShellGate('watchdog-down')
+    log(`服务端口连续 ${Math.round(ADOPT_DOWN_CONFIRM_MS / 1000)}s 无人应答（原 PID ${trackedPid || '未知'}）：进入交接裁决，确认是否有后续进程`)
+    server.settlingServing = false
+    server.handoverPromise = runHandover(trackedPid, null, null).catch((err) => {
+      server.settling = false
+      server.settlingServing = false
+      log('watchdog handover failed: ' + (err && err.message ? err.message : String(err)))
+    })
+    broadcastState()
+  } finally {
+    watchTrackedInFlight = false
   }
-  if (!handover.shouldDeclareGone({ downStreak: ++trackedDownTicks, tickMs: TRACK_WATCHDOG_MS, confirmMs: ADOPT_DOWN_CONFIRM_MS })) return
-  if (!up) return // 早已判定消失，不重复通知
-  // 端口静默 ≠ 服务消失：DSH 自重启时后继要先 bind 才被端口查到（实测空档 1~2s + 起服务 3~5s）。
-  // 统一改走交接裁决（按启动签名找后继，最多 HANDOVER_MAX_MS）：否则会把还没开始应答的自家后继
-  // 误判成"端口被其他程序占用"，进而误换端口、起出第二个实例（实测事故）。
-  if (server.claimed()) { clearClaimed(); server.handoverPromise = null }
-  else { server.adoptedPid = 0; server.adoptedAlive = false }
-  trackedDownTicks = 0
-  void refreshDesktopShellGate('watchdog-down')
-  log(`服务端口连续 ${Math.round(ADOPT_DOWN_CONFIRM_MS / 1000)}s 无人应答（原 PID ${trackedPid || '未知'}）：进入交接裁决，确认是否有后续进程`)
-  server.settlingServing = false
-  server.handoverPromise = runHandover(trackedPid, null, null).catch((err) => {
-    log('watchdog handover failed: ' + (err && err.message ? err.message : String(err)))
-  })
-  broadcastState()
 }
 
 // ---------- 使用量统计（可关闭；不阻塞启动，失败静默） ----------
@@ -9088,7 +9446,9 @@ function maybeSendUsageStats() {
     .finally(() => { usageStatsInFlight = null })
 }
 
+let tickTimer = null
 function onTick() {
+  if (reallyExit || exitCleanupComplete) return
   // 环境未就绪时周期性重测（缓存 30s 节流），用户在外部装好 Node/DSH 后自动就绪
   if (!envReady()) void refreshEnv(false)
   maybeSendUsageStats()
@@ -9133,11 +9493,24 @@ async function sendToFeishu(text, hook) {
   const fetchFn = (typeof electronNet !== 'undefined' && electronNet && typeof electronNet.fetch === 'function')
     ? electronNet.fetch.bind(electronNet)
     : fetch
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ msg_type: 'text', content: { text } }),
-  })
+  const ac = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = ac ? setTimeout(() => { try { ac.abort() } catch { /* noop */ } }, 15000) : null
+  let res
+  try {
+    res = await fetchFn(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ msg_type: 'text', content: { text } }),
+      ...(ac ? { signal: ac.signal } : {}),
+    })
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw Object.assign(new Error('请求超时（15 秒）'), { retryable: true })
+    }
+    throw err
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
   const data = await res.json().catch(() => ({}))
   const msg = String(data.msg || data.StatusMessage || '')
   const throttle = /too many|rate|frequen|限流|频繁/i.test(msg)
@@ -9214,14 +9587,18 @@ function buildFeedbackPack(text, contact, includeLogs) {
     `- 环境就绪：${envReady() ? '是' : '否'}`,
     `- 环境报告：${JSON.stringify(env)}`,
   )
+  const fullParts = parts.slice()
   if (includeLogs) {
     // 折叠重复行再入正文：反馈日志的长度主因是同一种错误/生命周期事件重复几十次（见 feedback-pack.js）。
     // 只带「启动器时间线 + 服务错误」两段：server.out.log 是例行心跳/模型列表，信息量低且会顶出额外的
     // 飞书消息，不再附带（日志仍在 ~/.dsh/dshl-logs 里，需要时作者会另行索取）。
     parts.push('', '## 日志 dshl.log（末尾 120 行）', '```', compactLog(tailOf(TRAY_LOG, 120)), '```')
     parts.push('', '## 日志 server.err.log（末尾 60 行）', '```', compactLog(tailOf(ERR_LOG, 60)), '```')
+    fullParts.push('', '## 日志 dshl.log（末尾 120 行，未折叠）', '```', tailOf(TRAY_LOG, 120), '```')
+    fullParts.push('', '## 日志 server.err.log（末尾 60 行，未折叠）', '```', tailOf(ERR_LOG, 60), '```')
   }
   const raw = parts.join('\n')
+  const rawFull = fullParts.join('\n')
   let body = raw
   if (body.length > FEEDBACK_BODY_MAX) body = body.slice(0, FEEDBACK_BODY_MAX) + '\n\n…（超出长度限制，已截断）'
   // 统一脱敏：server.out/err 是 DSH 子进程 stdout/stderr 原样落盘（含 "?token=<一次性启动令牌>"），
@@ -9234,7 +9611,7 @@ function buildFeedbackPack(text, contact, includeLogs) {
   try { fs.writeFileSync(filePath, body, 'utf8') } catch { /* noop */ }
   // 另存一份**未折叠**原文：折叠只丢"完全重复的行"，但排查时想看完整时间线还有这一份
   const fullPath = path.join(dir, `feedback-${ts}.full.md`)
-  try { fs.writeFileSync(fullPath, redact(raw).slice(0, FEEDBACK_BODY_MAX * 4), 'utf8') } catch { /* noop */ }
+  try { fs.writeFileSync(fullPath, redact(rawFull).slice(0, FEEDBACK_BODY_MAX * 4), 'utf8') } catch { /* noop */ }
   return { subject, body, filePath, fullPath }
 }
 
@@ -9245,11 +9622,12 @@ function buildFeedbackPack(text, contact, includeLogs) {
 // 若能在同页拿到 window.browserBridge，就能调 browser:* 改端口/重启服务/关窗口。
 // 唯一例外：说明页（loading.html）挂在标签视图里，webContents 不等于控制台/窗口壳，它自己那几条
 // 按钮要能用——按"必须是本机 loading.html 且只放行白名单命令"放行（trust.js 的 LOADING_PAGE_COMMANDS）。
-const LOADING_PAGE_URL = pathToFileURL(path.join(WWWROOT, 'loading.html')).href
+const normalizeFileDrive = (u) => IS_WIN ? String(u || '').replace(/^file:\/\/\/([a-z]):\//i, (_, d) => `file:///${d.toUpperCase()}:/`) : String(u || '')
+const LOADING_PAGE_URL = normalizeFileDrive(pathToFileURL(path.join(WWWROOT, 'loading.html')).href)
 // 控制台/窗口壳只允许停留本机 wwwroot 页面（senderOf 与导航守卫共用这一份判据）。
-const WWWROOT_URL = pathToFileURL(WWWROOT).href
+const WWWROOT_URL = normalizeFileDrive(pathToFileURL(WWWROOT).href)
 function isLocalWwwrootUrl(url) {
-  const value = String(url || '')
+  const value = normalizeFileDrive(url)
   return value === WWWROOT_URL || value.startsWith(WWWROOT_URL + '/')
 }
 
@@ -9271,15 +9649,29 @@ function guardChromeNavigation(wc, label) {
   try { wc.on('will-redirect', check) } catch { /* noop */ }
 }
 
-// 页面不需要摄像头/麦克风/屏幕共享/定位/串口……这些默认策略会直接授予；这里只放行确实用得到的几项。
+// 页面不需要摄像头/麦克风/屏幕共享/定位/串口……这些默认策略会直接授予；
+// 且只对受信任的本机来源（DSH 页面与本地 wwwroot）放行剪贴板与通知，第三方页面一律拒绝。
 const ALLOWED_PERMISSIONS = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'pointerLock'])
+function isPermissionOriginTrusted(originOrUrl) {
+  const raw = String(originOrUrl || '')
+  if (!raw) return false
+  return trust.isDshAppUrl(raw, WEB_URL) || isLocalWwwrootUrl(raw)
+}
 function installPermissionPolicy() {
   try {
     const ses = session.defaultSession
-    ses.setPermissionRequestHandler((_wc, permission, callback) => {
-      try { callback(ALLOWED_PERMISSIONS.has(String(permission))) } catch { /* noop */ }
+    ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+      const origin = (details && details.requestingUrl) || (() => { try { return wc && !wc.isDestroyed() ? wc.getURL() : '' } catch { return '' } })()
+      const ok = ALLOWED_PERMISSIONS.has(String(permission)) && isPermissionOriginTrusted(origin)
+      try { callback(ok) } catch { /* noop */ }
     })
-    ses.setPermissionCheckHandler((_wc, permission) => ALLOWED_PERMISSIONS.has(String(permission)))
+    ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+      const url = details && details.requestingUrl
+      const origin = url
+        || (requestingOrigin && requestingOrigin !== 'file://' && requestingOrigin !== 'null' ? requestingOrigin : '')
+        || (() => { try { return wc && !wc.isDestroyed() ? wc.getURL() : '' } catch { return '' } })()
+      return ALLOWED_PERMISSIONS.has(String(permission)) && isPermissionOriginTrusted(origin)
+    })
   } catch (err) { log('permission policy init failed: ' + ((err && err.message) || String(err))) }
 }
 
@@ -9467,18 +9859,22 @@ function sendThemeTokensToShell(json) {
     try { webWin.webContents.send('dshl:theme-tokens', json) } catch { /* noop */ }
   }
 }
+function emptyShellThemeTokens(zoom) {
+  return JSON.stringify({ tokens: {}, sidebarWidth: 0, sidebarBorderWidth: 0, sidebarCollapsed: false, modalOpen: false, layoutReady: false, pageBackground: '', webZoom: zoom || 100, theme: dshResolvedTheme() })
+}
 function pushDshThemeTokensToShell() {
-  if (!lastDshThemeRaw) return
+  if (!lastDshThemeRaw) {
+    if (!consoleIsOpen()) sendThemeTokensToShell(emptyShellThemeTokens(Config.webZoom))
+    return
+  }
   lastDshThemeTokensJson = dshThemeTokensForShell(lastDshThemeRaw, dshResolvedTheme())
-  // 控制台可见时顶栏跟随控制台主题；DSH 页面的最新采样只记账，切回 DSH（hideConsole）时再补发。
   if (consoleIsOpen()) return
   sendThemeTokensToShell(lastDshThemeTokensJson)
 }
 function pushConsoleThemeToShell() {
-  if (!lastConsoleThemeRaw) return
-  lastConsoleThemeTokensJson = consoleThemeTokensForShell(lastConsoleThemeRaw, dshResolvedTheme())
+  if (lastConsoleThemeRaw) lastConsoleThemeTokensJson = consoleThemeTokensForShell(lastConsoleThemeRaw, dshResolvedTheme())
   if (!consoleIsOpen()) return
-  sendThemeTokensToShell(lastConsoleThemeTokensJson)
+  sendThemeTokensToShell(lastConsoleThemeRaw ? lastConsoleThemeTokensJson : emptyShellThemeTokens(100))
 }
 
 function registerIpc() {
@@ -9489,7 +9885,9 @@ function registerIpc() {
     try {
       const win = updateWindowHandle && updateWindowHandle.window()
       const wc = win && !win.isDestroyed() ? win.webContents : null
-      if (!wc || wc.isDestroyed() || event.sender !== wc) {
+      let senderUrl = ''
+      try { senderUrl = wc ? (wc.getURL() || '') : '' } catch { /* noop */ }
+      if (!wc || wc.isDestroyed() || event.sender !== wc || !isLocalWwwrootUrl(senderUrl)) {
         log('update bridge: rejected command from untrusted sender (' + String(name) + ')')
         return JSON.stringify({ ok: false, error: '不可信的调用方' })
       }
@@ -9631,9 +10029,10 @@ function registerIpc() {
       if (!cleaned) return
       const prevTheme = dshResolvedTheme()
       const prevNavWidth = consoleNavWidthPx()
-      // 页面刚 reload、主题 CSS 还没挂上时采样到的 tokens 为空：沿用上一份有效调色板，
-      // 否则顶栏会在官方主题回来之前退回静态色（Windows 深色 + DSH 浅色时会闪成「白底白字」）。
-      if (!Object.keys(cleaned.tokens).length && lastDshThemeRaw && Object.keys(lastDshThemeRaw.tokens).length) {
+      // 页面刚 reload、主题 CSS 还没挂上时采样到的 tokens 为空：只有明暗相同时才沿用上一份有效调色板，
+      // 防止浅色/深色切换瞬间把旧调色板硬套到新主题上导致白底白字或黑底黑字。
+      if (!Object.keys(cleaned.tokens).length && lastDshThemeRaw && Object.keys(lastDshThemeRaw.tokens).length
+          && (!cleaned.themeKnown || lastDshThemeRaw.dark === cleaned.dark)) {
         cleaned.tokens = lastDshThemeRaw.tokens
       }
       lastDshThemeRaw = cleaned
@@ -9680,7 +10079,11 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
       switch (name) {
         case 'getState': return stateJson()
         case 'browserInit': return JSON.stringify({ url: WEB_URL })
-        case 'browser:consoleToggle': toggleConsole(value && value.page); return JSON.stringify({ open: consoleIsOpen() })
+        case 'browser:consoleToggle':
+          if (consoleIsOpen() && typeof nodeGateState === 'function' && nodeGateState().needed) {
+            return JSON.stringify({ open: true })
+          }
+          toggleConsole(value && value.page); return JSON.stringify({ open: consoleIsOpen() })
       case 'browser:updateOpen': showUpdateWindow(); return JSON.stringify({ open: updateWindowIsOpen() })
 
         case 'browser:tabNew': if (Config.tabsEnabled) webCreateTab(); return '{}'
@@ -9729,7 +10132,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           }
           return '{}'
         }
-        case 'browser:winClose': if (webWin && !webWin.isDestroyed()) { try { webWin.hide() } catch { /* noop */ } } return '{}'
+        case 'browser:winClose': if (webWin && !webWin.isDestroyed()) { try { webWin.close() } catch { /* noop */ } } return '{}'
         case 'start':
           if (profileOpBusy()) return JSON.stringify(profileBusyError())
           return JSON.stringify(await startForConsole())
@@ -9752,7 +10155,9 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           return JSON.stringify({ ok: ok === true, stopping: ok === false })
         }
         case 'openWeb': openDshOrConsole(); return '{}' // 环境未就绪/端口被占用时自动打开控制台
-        case 'consoleClose': hideConsole(); return '{}'
+        case 'consoleClose':
+          if (typeof nodeGateState === 'function' && nodeGateState().needed) return '{}'
+          hideConsole(); return '{}'
         case 'openUrlExternal': try { shell.openExternal(uiUrl()) } catch { /* noop */ } return '{}'
         case 'openLauncherRelease': {
           try { shell.openExternal(changelog.launcherReleaseUrl(app.getVersion())) } catch { /* noop */ }
@@ -9897,7 +10302,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           Config.crashStreak = 0
           Config.lastCrashReportedAt = ''
           Config.notifyCategories = notifyPolicy.defaultCategories()
-          Config.usageStats = true // 使用量统计回默认（开启）
+          Config.usageStats = false // 使用量统计回默认（关闭，与 docs/internals.md 与初始默认值一致）
           Config.desktopShell = true // 桌面快捷键模式也回默认（开启）；下次启动生效
           Config.desktopShellAutoEnabledFor = ''
           Config.notifiedLauncherVersion = ''
@@ -10032,6 +10437,11 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           const items = value && Array.isArray(value.items) ? value.items : []
           const opts = value && typeof value === 'object' ? value : {}
           delete opts.items
+          // 白名单过滤 IPC 参数，避免透传内部测试钩子字段到 envInstall
+          const allowedInstallOpts = new Set(['forceNodeInstall', 'nodeInstallMode', 'nodeUpgrade', 'nodeGate', 'engineRange', 'dshVersion', 'pnpmVersion', 'silent', 'migrate', 'autoUpdate'])
+          for (const key of Object.keys(opts)) {
+            if (!allowedInstallOpts.has(key)) delete opts[key]
+          }
           // 目标 DSH 的 engines 范围必须带给安装侧：Node 的"复用/升级/验收"都按它判。
           // 优先用 targetEngineRange（已安装 DSH 与目标 DSH 要求的并集）：回滚后只看旧 DSH 的
           // engines 会把 26.10 当成合格，升级入口点了也不会真正升级。
@@ -10074,7 +10484,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           // 控制台（重新）打开环境页时的全量快照：任务状态 + 环形日志
           return JSON.stringify(envInstall.getJob())
         }
-        case 'openInstallLog': try { shell.openPath(envInstall.installLogPath()) } catch { /* noop */ } return '{}'
+        case 'openInstallLog': try { envInstall.flushInstallLog(); shell.openPath(envInstall.installLogPath()) } catch { /* noop */ } return '{}'
         case 'diagnosticNow': {
           // 手动生成诊断报告（反馈前可先产出）：保存到日志目录诊断文件夹，保留最近 3 份
           const file = diagnostics.saveReport(buildDiagReport())
@@ -10084,8 +10494,9 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
         }
         case 'openDiagnosticsDir': try { shell.openPath(DIAG_DIR) } catch { /* noop */ } return '{}'
         case 'ackCrashNotice': {
-          // 用户点击崩溃提示的「知道了/×」：按该次崩溃的启动时间戳记账，之后不再重复提示
-          const at = (runGuardHandle && runGuardHandle.previousRun && runGuardHandle.previousRun.startedAt) || ''
+          // 用户点击崩溃提示的「知道了/×」：按该次崩溃的启动时间戳（或不可读哨兵）记账，之后不再重复提示
+          const prev = runGuardHandle && runGuardHandle.previousRun
+          const at = (prev && (prev.startedAt || (prev.unreadable ? 'unreadable' : ''))) || ''
           Config.crashNoticeDismissed = at
           try { saveConfig() } catch { /* noop */ }
           broadcastState()
@@ -10136,16 +10547,17 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
           // 单卡片动作也支持「先改 profile、最后统一重启」：控制台更新/安装时传 defer，
           // 与「一键更新/一键安装」同一套挂起机制，避免点一次更新就重启一次服务。
           const defer = !!(value && value.defer)
-          // 先让卡片进入忙态并立刻推给控制台：这段动作末尾还要重启服务（实测约 10 秒），
-          // 只在 pnpm 期间显示忙态会留出一段"看着已经结束"的空档，用户会以为点了没反应。
-          pluginActionBusy.set(id, action)
-          broadcastState()
-          try {
-            return JSON.stringify(await withProfileOp(`插件 ${action}`, () => runManagedPluginAction(id, action, { defer })))
-          } finally {
-            pluginActionBusy.delete(id)
-            broadcastState() // 忙态解除 + 结果（lastChange/error）一起推给控制台
-          }
+          // 仅在真正拿到 profile 写锁后才登记并清理 pluginActionBusy：被锁拒绝的重复点击不会误清在途卡片的忙态。
+          return JSON.stringify(await withProfileOp(`插件 ${action}`, async () => {
+            pluginActionBusy.set(id, action)
+            broadcastState()
+            try {
+              return await runManagedPluginAction(id, action, { defer })
+            } finally {
+              pluginActionBusy.delete(id)
+              broadcastState() // 忙态解除 + 结果（lastChange/error）一起推给控制台
+            }
+          }))
         }
         case 'pluginsRetryEnvFailed': return JSON.stringify(await withProfileOp('重试失败的插件', () => retryPluginEnvFailures()))
         case 'pluginsAckGateNotice': return JSON.stringify(ackPluginGateNotice())
@@ -10173,7 +10585,7 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
             running: server.running(),
             pid: server.displayPid(),
           }
-          try { clipboard.writeText(JSON.stringify(diag, null, 2)) } catch { /* noop */ }
+          try { clipboard.writeText(redact(JSON.stringify(diag, null, 2))) } catch { /* noop */ }
           notify('DeepSeek Harness', '诊断信息已复制到剪贴板，请粘贴给开发者')
           return '{}'
         }
@@ -10206,7 +10618,11 @@ ipcMain.handle('dsh:cmd', async (event, name, value) => {
 
 // 退出/更新使用同一停止实现：仅自管服务，强杀后仍验证 PID 已退出。
 async function stopServerFast() {
-  if (serviceStopPromise) await serviceStopPromise
+  if (serviceStopPromise) {
+    try {
+      await Promise.race([serviceStopPromise, sleep(10000)])
+    } catch { /* 在途普通停服报错不阻断强杀兜底 */ }
+  }
   const stopped = await stopServer({ managedOnly: true, force: true })
   if (stopped !== true) throw new Error('服务正在停止中，尚未确认退出，请稍候重试')
   return true
@@ -10919,13 +11335,12 @@ function scheduleManagedPluginStateSync() {
   if (SELF_TEST) return
   clearTimeout(pluginStateSyncTimer)
   pluginStateSyncTimer = setTimeout(() => {
+    if (profileOpBusy()) { scheduleManagedPluginStateSync(); return }
     try {
-      const names = MANAGED_NPM_PLUGINS.map((d) => d.npm).concat([market.PLUGIN_NAME])
-      const result = pluginSwitch.reconcileDisabledPackages(names)
-      if (result.changed) log('plugins: 已把 DSH 市场的禁用状态同步到 patch 层（' + result.names.join('、') + '）')
-    } catch (err) {
-      log('plugins: 同步 DSH 市场禁用状态失败：' + ((err && err.message) || String(err)))
-    }
+      const names = [...new Set(MANAGED_NPM_PLUGINS.map((d) => d.npm).concat([market.PLUGIN_NAME], profileTargetNamesCached()))]
+      const r = pluginSwitch.reconcileDisabledPackages(names)
+      if (r.changed) log('plugins: 已同步 DSH 市场禁用状态（' + r.names.join('、') + '）')
+    } catch (e) { log('plugins: 同步禁用状态失败：' + ((e && e.message) || String(e))) }
     try { pluginDiskStamp = managedPluginDiskStamp() } catch { /* noop */ }
     broadcastState()
   }, 400)
@@ -10941,6 +11356,7 @@ function watchManagedPluginState() {
         const name = String(filename || '')
         if (accept(name)) scheduleManagedPluginStateSync()
       })
+      watcher.on('error', () => { /* 目录被删除/重命名时静默忽略，由周期性指纹同步兜底 */ })
       pluginStateWatchers.push(watcher)
     } catch { /* directory not created yet */ }
   }
@@ -11056,7 +11472,7 @@ function init() {
     getTabs: () => webTabs,
     // DSH「关闭当前页面/窗口」最后一步（page.close → shortcuts.closeWindow → 原生关窗）：
     // 与托盘「关闭」同语义 —— 只隐藏窗口，进程与服务继续常驻。
-    closeWindow: () => { if (webWin && !webWin.isDestroyed()) webWin.hide() },
+    closeWindow: () => { if (webWin && !webWin.isDestroyed()) { try { webWin.close() } catch { /* noop */ } } },
     userDataDir: SELF_TEST ? path.join(HOME, 'userdata') : app.getPath('userData'),
     platform: process.platform,
   })
@@ -11068,8 +11484,18 @@ function init() {
   try { fs.rmSync(DESKTOP_SHELL_MARKER, { force: true }) } catch { /* noop */ }
 
   if (SELF_TEST) {
-    openWebUi({ hidden: true })
-    if (webWin) webWin.webContents.once('did-finish-load', () => { void runSelfTest() })
+    void (async () => {
+      if (!args.port && !(await canBindPort(selfTestPort))) {
+        const alt = await findBindablePort(15081)
+        if (alt > 0) {
+          selfTestPort = alt
+          applyRuntimePort()
+          log(`selftest: 默认端口 3999 不可监听，自动切换至空闲端口 ${alt}`)
+        }
+      }
+      openWebUi({ hidden: true })
+      if (webWin) webWin.webContents.once('did-finish-load', () => { void runSelfTest() })
+    })()
     return
   }
 
@@ -11208,11 +11634,17 @@ function init() {
   // 启动默认打开唯一窗口：窗口先出现并显示加载页；首次运行/环境未就绪时控制台自动覆盖到前台。
   void (async () => {
     openWebUi({ loading: true, loadingReason: 'start', console: firstRun, consolePage: firstRun ? 'wizard' : 'main' })
+    // 上次 DSH 更新若被中断（装到一半退出启动器），安装目录会残留半套文件 → 先自愈再正式探测/拉服务
+    try { await dshUpdater.recoverInterruptedUpdate() } catch (err) { log('dsh-update: 中断恢复异常：' + (err && err.message ? err.message : String(err))) }
     await refreshEnv(true)
     maybeMigrateDsh()
-    // 上次 DSH 更新若被中断（装到一半退出启动器），安装目录会残留半套文件 → 先自愈再探测/拉服务
-    try { await dshUpdater.recoverInterruptedUpdate() } catch (err) { log('dsh-update: 中断恢复异常：' + (err && err.message ? err.message : String(err))) }
-    void maybeApplyDefenderExclusion() // 安装/升级后首次运行：尝试添加 Defender 排除项（一次 UAC）
+    // 安装/升级后首次运行：若即将走官方 MSI 首装 Node，则把 Defender 排除项合并到 MSI 同一次 UAC 中，
+    // 避免连弹两次 UAC 并确保排除项在 DSH 大量文件落盘前生效；其余场景沿用启动期检查。
+    if (shouldDeferDefenderExclusionForMsi(envReport, Config)) {
+      log('defender: 检测到将通过官方 MSI 安装 Node.js，排除项申请已合并至安装授权（仅弹一次 UAC）')
+    } else {
+      void maybeApplyDefenderExclusion()
+    }
     if (!envReady()) {
       showConsolePage(firstRun ? 'wizard' : 'env')
       log('environment not ready, console opened for one-click install')
@@ -11239,13 +11671,13 @@ function init() {
     void maybeRemoveRetiredPlugins() // 退役清理与新装不同，不改变用户的插件安装选择
     if (!server.running() && !SELF_TEST) void refreshWebUiPhase() // 启动失败：说明页切换为对应状态（未启动/卡住等）
   })()
-  setInterval(onTick, TRACK_WATCHDOG_MS)
+  tickTimer = setInterval(onTick, TRACK_WATCHDOG_MS)
   // 开发模式热刷新（npm run dev / VS Code F5）：wwwroot 产物变化 → 控制台/窗口壳自动重载，无需重启启动器。
   // DSH 页面视图不受影响（分屏视图挂的是 DSH 页面）。
   if (!app.isPackaged) {
     let devReloadTimer = null
     try {
-      fs.watch(WWWROOT, () => {
+      const devWatcher = fs.watch(WWWROOT, () => {
         clearTimeout(devReloadTimer)
         devReloadTimer = setTimeout(() => {
           if (consoleSurfaceHandle) consoleSurfaceHandle.reload()
@@ -11253,6 +11685,7 @@ function init() {
           log('dev: wwwroot changed → console hot-reloaded')
         }, 150)
       })
+      devWatcher.on('error', () => { /* noop */ })
       log('dev: console hot reload enabled (npm run dev)')
     } catch (err) { log('dev: hot reload watch failed: ' + (err && err.message ? err.message : String(err))) }
   }
@@ -11284,6 +11717,9 @@ app.on('will-quit', () => {
   try { desktopShell.dispose() } catch { /* noop */ }
   // 兜底：任何走到 will-quit 的路径都算受控退出（幂等，重复调用无副作用）
   try { if (runGuardHandle) runGuardHandle.markClean() } catch { /* noop */ }
+  try { if (tickTimer) { clearInterval(tickTimer); tickTimer = null } } catch { /* noop */ }
+  try { for (const w of pluginStateWatchers.splice(0)) { try { w.close() } catch { /* noop */ } } } catch { /* noop */ }
+  try { envInstall.flushInstallLog() } catch { /* noop */ }
 })
 app.on('window-all-closed', () => { /* 托盘常驻，不退出 */ })
 app.on('activate', () => openDshOrConsole()) // macOS Dock 点击
@@ -11300,7 +11736,7 @@ app.on('activate', () => openDshOrConsole()) // macOS Dock 点击
 function onSessionEnd() {
   systemSessionEnding = true // 系统关机不等待异步收尾，也不自动安装更新。
   reallyExit = true
-  try { saveWebWindowState() } catch { /* noop */ }
+  try { if (saveWebWindowState()) saveConfig() } catch { /* noop */ }
   try { if (runGuardHandle) runGuardHandle.markClean() } catch { /* noop */ }
   try { lifecycle.emit('app.exit', { reason: 'session-end' }) } catch { /* noop */ }
 }
@@ -11317,6 +11753,11 @@ process.on('uncaughtException', (err) => {
   // marker 必须留下作为"上次非正常退出"的证据，交给下次启动弹通知 + 自动收集诊断报告。
   try { lifecycle.emit('app.uncaught', { err: ((err && err.message) || String(err)).slice(0, 128) }) } catch { /* noop */ }
   try { log('uncaught: ' + ((err && err.stack) || err)) } catch { /* noop */ }
+})
+process.on('unhandledRejection', (reason) => {
+  const msg = (reason && reason.message) ? reason.message : String(reason || '')
+  try { lifecycle.emit('app.uncaught', { err: ('rejection: ' + msg).slice(0, 128) }) } catch { /* noop */ }
+  try { log('unhandledRejection: ' + ((reason && reason.stack) || msg)) } catch { /* noop */ }
 })
 
 try { fs.unlinkSync(SELFTEST_RESULT) } catch { /* noop */ }

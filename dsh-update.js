@@ -268,7 +268,10 @@ async function recoverInterruptedUpdate() {
   // 改名切换事务：改名是 O(1) 的，先按文件系统事实收场，能不重装就不重装
   if (st.swap && st.installDir) {
     const handled = await recoverSwapTransaction(st, nodeBin, { from, to })
-    if (handled) return handled
+    if (handled) {
+      try { if (typeof refreshEnv === 'function') await refreshEnv(true) } catch { /* noop */ }
+      return handled
+    }
     log('dsh-update: 改名切换事务无法就地修复，改用重装路径')
   }
   notify('DeepSeek Harness', `上次 DSH 更新未完成（${from || '?'} → ${to}），正在自动修复…`)
@@ -278,7 +281,7 @@ async function recoverInterruptedUpdate() {
       const globalRoot = await envInstall.resolveGlobalRoot(nodeBin)
       ok = (await runGlobalUpdate(nodeBin, globalRoot, to)).ok
     } else if (kind === 'managed') {
-      envInstall.startInstall(['dsh'], { dshVersion: to, autoUpdate: true })
+      envInstall.startInstall(['dsh'], { dshVersion: to, autoUpdate: true, silent: true })
       ok = (await waitForJob()) === 'done'
     } else {
       log('dsh-update: 该安装形态不支持自动修复（kind=' + kind + '）')
@@ -441,12 +444,14 @@ function getState() {
 // 缓存与渠道同源，切了渠道它就不再可信；若不作废，"重试"会照着旧渠道的缓存装
 // （由 decideUpdateTarget 的 channel-mismatch / no-target 兜底拦下，但这里直接从源头清掉）。
 // 同时记下"用户显式选过这个渠道"，供降级闸区分"意图内的下降"与"缓存过期"。
+let channelEpoch = 0
 function noteChannelChange() {
+  channelEpoch++
   userSwitchedChannel = channelOf()
   staging = null // 旧渠道的预装树作废（暂存目录名是版本号，下次检查会自己清场）
   stageBlock = null // "目标版本不可用"的结论同样绑定版本号，换渠道后不再成立
   clearTargetRequirement() // 目标要求也绑定渠道/版本，换渠道后不再成立
-  setState({ status: 'idle', error: '', latest: '', latestChannel: '', prewarmed: false, staged: false, stageVersion: '' })
+  setState({ status: 'idle', error: '', latest: '', latestChannel: '', latestTag: '', nodeBlocked: false, prewarmed: false, staged: false, stageVersion: '' })
 }
 
 // ---------- 目标版本的 Node 要求（停服前预检） ----------
@@ -1253,6 +1258,7 @@ function transactionKeepNames() {
 
 /** 后台预装：把目标版本完整装进暂存 prefix 并探测确认可用。只为全局形态服务。 */
 async function stageLatest(version, nodeBin, kind, installDir) {
+  const epoch = channelEpoch
   // 托管形态有 env-install 自己的原子安装，npx 形态没有可切换的目录：都不走这里
   if (kind !== 'global') return { ok: false, reason: 'kind-' + (kind || 'unknown') }
   const paths = planSwapPaths({ installDir, version })
@@ -1296,6 +1302,10 @@ async function stageLatest(version, nodeBin, kind, installDir) {
     installedBinLayout: installed.binLayout,
   })
   if (decided.action !== 'use') {
+    if (epoch !== channelEpoch) {
+      await removeTree(paths.stagePrefix, '渠道已切换，清理过期预装树')
+      return { ok: false, reason: 'channel-changed' }
+    }
     if (decided.reason === 'staged-tree-broken') {
       stageBlock = { version, detail: probeFailureDetail(probe.output) }
       log(`dsh-update: target v${version} 的安装树自身无法运行，已阻止升级：${stageBlock.detail}`)
@@ -1308,6 +1318,10 @@ async function stageLatest(version, nodeBin, kind, installDir) {
       : `dsh-update: staged tree rejected (${decided.reason})：退回完整安装路径`)
     await removeTree(paths.stagePrefix, '被拒绝的预装树')
     return { ok: false, reason: decided.reason }
+  }
+  if (epoch !== channelEpoch) {
+    await removeTree(paths.stagePrefix, '渠道已切换，丢弃旧渠道预装树')
+    return { ok: false, reason: 'channel-changed' }
   }
   stageBlock = null
   staging = {
@@ -1438,11 +1452,12 @@ async function finalizeSwap(state) {
 // 托管/npx 形态：仍只预热缓存（托管有 env-install 自己的原子安装，npx 没有可切换的目录）。
 async function warmLatest(latest, nodeBin, kind, installDir) {
   if (warming) return warming
+  const epoch = channelEpoch
   warming = (async () => {
     try {
       if (kind === 'global' && installDir) {
         const r = await stageLatest(latest, nodeBin, kind, installDir)
-        if (r.ok) return
+        if (r.ok || epoch !== channelEpoch) return
         // 缓存已经热过就别重复灌一遍（每次检查都会重试预装，失败原因通常不在缓存上）
         if (state.prewarmed) return
         log('dsh-update: staging unavailable (' + r.reason + ')，退回缓存预热')
@@ -1455,6 +1470,7 @@ async function warmLatest(latest, nodeBin, kind, installDir) {
         fs.mkdirSync(tmp, { recursive: true })
         let ok = false
         for (const registry of registries()) {
+          if (epoch !== channelEpoch) return
           const args = ['install', '--prefix', tmp, `@deepseek-ai/dsh@${latest}`, '--ignore-scripts', '--no-audit', '--no-fund']
           if (registry) args.push('--registry', registry)
           const r = await runNpm(args, { nodeBin, timeoutMs: 15 * 60 * 1000, mutation: true })
@@ -1463,11 +1479,12 @@ async function warmLatest(latest, nodeBin, kind, installDir) {
         }
         if (!ok) throw new Error('npm 预热失败')
       }
+      if (epoch !== channelEpoch) return
       log(`dsh-update: warm cached v${latest} (kind=${kind})`)
       setState({ prewarmed: true })
     } catch (err) {
       log('dsh-update: warm error: ' + (err && err.message ? err.message : String(err)))
-      setState({ prewarmed: false })
+      if (epoch === channelEpoch) setState({ prewarmed: false })
     } finally {
       warming = null
     }
@@ -1502,17 +1519,17 @@ function secondsSince(t0) {
 
 // 检查收尾：复位在途标记，并把"在途期间被吞掉的手动点击"补上。
 // 只有本轮静默收场（idle）时才补查：此时界面上没有任何结果，不补就等于这次点击永远没发生。
-function finishCheck() {
+function finishCheck(staleChannel = false) {
   checking = false
   checkingSince = 0
   if (checkTimer) { clearTimeout(checkTimer); checkTimer = null }
-  if (!manualQueued) return
+  if (!manualQueued && !staleChannel) return
   manualQueued = false
-  if (state.status !== 'idle') {
+  if (!staleChannel && state.status !== 'idle') {
     log(`dsh-update: 在途检查已给出结果（status=${state.status}），并入的手动点击不再补查`)
     return
   }
-  log('dsh-update: 在途检查静默收场（idle），补跑一次手动检查')
+  log(staleChannel ? 'dsh-update: 渠道在检查期间切换，按新渠道补跑一次检查' : 'dsh-update: 在途检查静默收场（idle），补跑一次手动检查')
   setImmediate(() => { void checkOnce('manual', true) })
 }
 
@@ -1552,6 +1569,7 @@ async function checkOnce(reason, force) {
     log(`dsh-update: 距上次检查 ${Math.round(sinceLastCheck / 60000)} 分钟（地板 ${CHECK_MIN_GAP_MS / 60000} 分钟），本次 ${reason || 'startup'} 检查跳过`)
     return { ok: false, skipped: 'floor' }
   }
+  const epoch = channelEpoch
   if (manual) log(`dsh-update: 手动检查开始（渠道 ${channelOf()}）`)
   checking = true
   checkingSince = now
@@ -1567,11 +1585,11 @@ async function checkOnce(reason, force) {
     setState(force
       ? { status: 'error', error: `检查超时：${seconds} 秒内没有取回结果（npm 或网络无响应）` }
       : { status: 'idle' })
-    finishCheck()
+    finishCheck(epoch !== channelEpoch)
   }, checkTimeoutMs)
   try {
     const report = await envDetect.detectEnv(false)
-    if (timedOut) return
+    if (timedOut || epoch !== channelEpoch) return
     if (!report || !report.plan) {
       log('dsh-update: environment not ready, check skipped')
       setState(force ? { status: 'error', error: '运行环境未就绪，无法检查 DSH 更新', nodeBlocked: false } : { status: 'idle' })
@@ -1585,7 +1603,7 @@ async function checkOnce(reason, force) {
       return
     }
     const latest = await fetchLatest(plan.nodeCmd)
-    if (timedOut) return
+    if (timedOut || epoch !== channelEpoch) return
     // 记的是"上次尝试"而不是"上次成功"：写在判空之前，取版本失败也落盘。
     // 这样离线时反复重启启动器不会每次都去等两个源各 90 秒；失败的重试机会落在地板到期后的下一次
     // 启动检查或下一个周期 tick 上（alpha 1 小时 / latest 6 小时；把这次写入挪到判空之后会拆掉地板的这层保护）。
@@ -1642,13 +1660,13 @@ async function checkOnce(reason, force) {
       if (!warming) void cleanupStage(stageRootOf(installDir), '', transactionKeepNames())
     }
   } catch (err) {
-    if (timedOut) return
+    if (timedOut || epoch !== channelEpoch) return
     log('dsh-update: check failed: ' + (err && err.message ? err.message : String(err)))
     // nodeBlocked 必须显式复位：上一轮"目标要求更高 Node"的拦截结论不适用于一次网络失败，
     // 否则按钮会继续显示「打开运行环境」，而错误原因其实是"检查失败"。
     setState(force ? { status: 'error', error: err && err.message ? err.message : String(err), nodeBlocked: false } : { status: 'idle' })
   } finally {
-    if (!timedOut) finishCheck()
+    if (!timedOut) finishCheck(epoch !== channelEpoch)
   }
 }
 
@@ -1772,7 +1790,7 @@ async function updateNow(opts = {}) {
       try {
         if (markProgress) markProgress('install')
         setUpdatePhase(2, '正在安装新版本（统一安装引擎）…')
-        envInstall.startInstall(['dsh'], { dshVersion: latest, autoUpdate: true })
+        envInstall.startInstall(['dsh'], { dshVersion: latest, autoUpdate: true, silent: true })
         const status = await waitForJob()
         if (status !== 'done') throw new Error(`更新任务未完成（${status}）`)
       } catch (err) {
@@ -1867,7 +1885,7 @@ async function updateNow(opts = {}) {
       try {
         if (markProgress) markProgress('install')
         setUpdatePhase(2, '正在安装新版本（统一安装引擎）…')
-        envInstall.startInstall(['dsh'], { dshVersion: latest, autoUpdate: true })
+        envInstall.startInstall(['dsh'], { dshVersion: latest, autoUpdate: true, silent: true })
         const status = await waitForJob()
         if (status !== 'done') throw new Error(`迁移任务未完成（${status}）`)
         migrated = true
@@ -1951,7 +1969,7 @@ async function updateNow(opts = {}) {
             if (reloadWebTabs) reloadWebTabs()
             log(`dsh-update: rollback restart ${restarted ? 'ok' : 'failed'}`)
           }
-          Config.dshVersion = fromVersion
+          // 回滚后保持 Config.dshVersion 为 'latest'，不要永久钉死在旧版本（否则后续重装/迁移永远装旧版）
           Config.dshUpdateCheckedAt = Date.now()
           try { saveConfig() } catch { /* noop */ }
           if (restarted) {
@@ -2047,8 +2065,11 @@ async function updateNow(opts = {}) {
     const message = err && err.message ? err.message : String(err)
     setState({ status: 'error', error: message, nodeBlocked: false, phaseDetail: message })
     // 已明确失败（非被中断）：写终态，避免下次启动被自愈逻辑当成"未完成的更新"重装一遍。
-    // 但改名切换事务不能标 failed —— 下次启动要靠它判断"补完 / 退回"。
-    if (txInfo && !swapState) { try { writeUpdateState(Object.assign({}, txInfo, { phase: 'failed' })) } catch { /* noop */ } }
+    // 但改名切换事务不能标 failed —— 下次启动要靠它判断"补完 / 退回"（即使 swapStagedInto 内部已落盘 swap:true 失败）。
+    const diskTx = typeof readUpdateState === 'function' ? readUpdateState() : null
+    if (txInfo && !swapState && !(diskTx && diskTx.swap)) {
+      try { writeUpdateState(Object.assign({}, txInfo, { phase: 'failed' })) } catch { /* noop */ }
+    }
   } finally {
     updating = false
   }

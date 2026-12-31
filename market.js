@@ -237,8 +237,14 @@ function resolveFetch() {
   return globalThis.fetch
 }
 
-function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeoutMs = 15000 } = {}) {
+function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeoutMs = 15000, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const err = new Error('安装已取消')
+      err.cancelled = true
+      err.transient = false
+      return reject(err)
+    }
     let parsed
     try {
       parsed = new URL(url)
@@ -246,8 +252,15 @@ function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeout
       if (allowedOrigin && parsed.origin !== allowedOrigin) throw new Error('unexpected origin')
     } catch (e) { return reject(e) }
     const controller = new AbortController()
+    let cancelled = false
+    const onExternalAbort = () => { cancelled = true; controller.abort() }
+    if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), timeoutMs)
-    const finish = (fn, value) => { clearTimeout(timer); fn(value) }
+    const finish = (fn, value) => {
+      clearTimeout(timer)
+      if (signal) { try { signal.removeEventListener('abort', onExternalAbort) } catch { /* noop */ } }
+      fn(value)
+    }
     const doFetch = resolveFetch()
     doFetch(parsed.href, { signal: controller.signal, redirect: 'error', cache: 'no-store' })
       .then((res) => {
@@ -271,6 +284,12 @@ function httpJsonFetch(url, { allowedOrigin, maxBytes = 1 * 1024 * 1024, timeout
       })
       .then((value) => finish(resolve, value))
       .catch((e) => {
+        if (cancelled) {
+          const err = new Error('安装已取消')
+          err.cancelled = true
+          err.transient = false
+          return finish(reject, err)
+        }
         if (e && e.status === undefined && e.transient === undefined) e.transient = true
         finish(reject, e)
       })
@@ -322,20 +341,48 @@ function verifyNpmManifestShape(manifest, expectedName) {
   return out
 }
 
+// 受控短期复用池：只由 verifyNpmPackage 校验通过后写入，外部不可伪造。
+// 默认 reuseRecentMs=0（每次实时联网校验，守住既有调用与单测语义）；
+// 首装/批量安装刚做完门禁预检（resolveNpmVersion）的几秒后进入 installBatch/installByName 时显式 opt-in，
+// 消除 5 个插件再次重复串行访问官方源造成的 10~75 秒空等。
+const RECENT_VERIFY_TTL_MS = 5 * 60 * 1000
+const recentVerified = new Map()
+
+function clearRecentVerified() {
+  recentVerified.clear()
+}
+
+function cloneVerified(entry) {
+  const out = { name: entry.name, version: entry.version, peerDependencies: Object.assign({}, entry.peerDependencies || {}) }
+  if (entry.engines && typeof entry.engines === 'object') out.engines = Object.assign({}, entry.engines)
+  return out
+}
+
 async function verifyNpmPackage(name, version, opts = {}) {
   if (!NPM_PACKAGE_PATTERN.test(name)) throw new Error('npm 包名格式不合法')
   const hasVersion = version !== undefined && version !== null && version !== ''
   const exact = hasVersion ? String(version) : ''
   if (hasVersion && !EXACT_VERSION_PATTERN.test(exact)) throw new Error('npm 未提供精确的版本号')
-  const suffix = `/${encodeURIComponent(name)}/${exact ? encodeURIComponent(exact) : 'latest'}`
+  const reuseMs = Number(opts.reuseRecentMs) > 0 ? Number(opts.reuseRecentMs) : 0
+  const cacheKey = hasVersion ? `${name}@${exact}` : name
   const allowMirror = opts.fallbackMirror !== false
+  if (reuseMs > 0) {
+    const hit = recentVerified.get(cacheKey)
+    if (hit && Date.now() - hit.at < reuseMs && (!exact || hit.version === exact) && (allowMirror || !hit.fromMirror)) {
+      return cloneVerified(hit)
+    }
+  }
+  const suffix = `/${encodeURIComponent(name)}/${exact ? encodeURIComponent(exact) : 'latest'}`
   let raw
+  let fromMirror = false
   try {
     raw = await httpJsonFetch(`${NPM_REGISTRY_ORIGIN}${suffix}`, {
       allowedOrigin: NPM_REGISTRY_ORIGIN,
       maxBytes: 1 * 1024 * 1024,
+      signal: opts.signal,
     })
   } catch (e) {
+    if (e && e.cancelled) throw e
     // 只有官方源遇到限流（429）/ 5xx / 网络异常超时时才回退 npmmirror；
     // 404 或非瞬时错直接报错，不掩盖包不存在的事实。
     if (!allowMirror || !e || !e.transient) {
@@ -345,14 +392,20 @@ async function verifyNpmPackage(name, version, opts = {}) {
       raw = await httpJsonFetch(`${NPMMIRROR_REGISTRY_ORIGIN}${suffix}`, {
         allowedOrigin: NPMMIRROR_REGISTRY_ORIGIN,
         maxBytes: 1 * 1024 * 1024,
+        signal: opts.signal,
       })
+      fromMirror = true
     } catch (e2) {
+      if (e2 && e2.cancelled) throw e2
       throw new Error('无法从 npm 官方源验证包' + (exact ? '@' + exact : '') + '（' + ((e && e.message) || String(e))
         + '；镜像回退亦失败：' + ((e2 && e2.message) || String(e2)) + '）')
     }
   }
   const out = verifyNpmManifestShape(raw, name)
   if (exact && out.version !== exact) throw new Error('npm 返回的版本 ' + out.version + ' 与请求 ' + exact + ' 不一致')
+  const record = Object.assign(cloneVerified(out), { at: Date.now(), fromMirror })
+  recentVerified.set(`${name}@${out.version}`, record)
+  if (!hasVersion) recentVerified.set(name, record)
   return out
 }
 
@@ -852,7 +905,9 @@ function killSpawnTree(child) {
  * 运行中的 dsh 正占着这些文件；包也已经在 node_modules 里（第一次 add 失败后 pnpm
  * 已经把包放进去，此时 approve-builds 才看得到 pending 项）。
  */
-async function approveBuilds(specs) {
+async function approveBuilds(specs, opts = {}) {
+  const signal = opts && opts.signal
+  if (signal && signal.aborted) return { ok: false, cancelled: true, error: '安装已取消' }
   const normalized = normalizeBuildSpecs(specs)
   if (!normalized.ok) return normalized
   const list = normalized.list
@@ -896,9 +951,17 @@ async function approveBuilds(specs) {
     child.stdout.on('data', cap)
     child.stderr.on('data', cap)
     const timer = setTimeout(() => { killSpawnTree(child) }, CLI_TIMEOUT_MS)
-    child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: error.message || String(error) }) })
-    child.on('exit', (code) => {
+    let cancelled = false
+    const onAbort = () => { cancelled = true; killSpawnTree(child) }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    const cleanup = () => {
       clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+    }
+    child.on('error', (error) => { cleanup(); resolve({ ok: false, cancelled, error: cancelled ? '安装已取消' : (error.message || String(error)) }) })
+    child.on('exit', (code) => {
+      cleanup()
+      if (cancelled) return resolve({ ok: false, cancelled: true, error: '安装已取消' })
       const output = chunks.join('').trimEnd()
       if (code === 0) resolve({ ok: true, output })
       else resolve({ ok: false, error: 'pnpm approve-builds 退出码 ' + code + (output ? '：' + output : ''), output })
@@ -962,7 +1025,8 @@ async function installByName(name, opts = {}) {
       s.busy = ''
       return { ok: true, already: true, version: before.version }
     }
-    const verified = hasTargetVersion ? await verifyNpmPackage(pkg, targetVersion) : await verifyNpmPackage(pkg)
+    const verifyOpts = { reuseRecentMs: opts.force ? 0 : RECENT_VERIFY_TTL_MS, signal: opts.signal }
+    const verified = hasTargetVersion ? await verifyNpmPackage(pkg, targetVersion, verifyOpts) : await verifyNpmPackage(pkg, undefined, verifyOpts)
     installSpec = pkg + '@' + verified.version
     log('installing ' + pkg + '@' + verified.version + '（npm 官方源校验通过）…')
     // -w：profile 目录本身是一个 pnpm workspace 根（pnpm-workspace.yaml），
@@ -993,8 +1057,9 @@ async function installByName(name, opts = {}) {
       const builds = Array.isArray(env.builds) ? env.builds : []
       if (builds.length > 0 && builds.every((spec) => isBuildAllowed(spec, opts.buildAllowlist))) {
         let approval
-        try { approval = await approveBuilds(builds) }
+        try { approval = await approveBuilds(builds, { signal: opts.signal }) }
         catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
+        if (approval && approval.cancelled) { clearBusy(); return { ok: false, cancelled: true, error: '安装已取消' } }
         if (approval.ok) {
           const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
           try {
@@ -1087,17 +1152,54 @@ async function installBatch(items, opts = {}) {
   const allowlist = [...new Set(todo.flatMap((x) => Array.isArray(x.buildAllowlist) ? x.buildAllowlist : []))]
   let specs = []
   try {
-    const verifiedList = []
-    for (const x of todo) {
-      if (opts.signal && opts.signal.aborted) {
-        const err = new Error('安装已取消')
-        err.cancelled = true
-        throw err
-      }
-      const hasVer = x.targetVersion !== undefined && x.targetVersion !== null && String(x.targetVersion).trim() !== ''
-      const v = hasVer ? await verifyNpmPackage(x.name, String(x.targetVersion).trim()) : await verifyNpmPackage(x.name)
-      verifiedList.push({ name: x.name, version: v.version, spec: x.name + '@' + v.version })
+    // 有界并发（最多 4 路）校验并优先复用刚刚通过 verifyNpmPackage 校验过的精确版本：
+    // 任一包失败立即通过子 AbortController 中止其他在途请求，避免白等超时。
+    const verifiedList = new Array(todo.length)
+    const batchAbort = new AbortController()
+    const onOuterAbort = () => batchAbort.abort()
+    if (opts.signal) {
+      if (opts.signal.aborted) batchAbort.abort()
+      else opts.signal.addEventListener('abort', onOuterAbort, { once: true })
     }
+    const verifyOpts = { reuseRecentMs: opts.force ? 0 : RECENT_VERIFY_TTL_MS, signal: batchAbort.signal }
+    let cursor = 0
+    let firstError = null
+    const worker = async () => {
+      while (!firstError) {
+        const idx = cursor++
+        if (idx >= todo.length) return
+        if (opts.signal && opts.signal.aborted) {
+          const err = new Error('安装已取消')
+          err.cancelled = true
+          firstError = err
+          batchAbort.abort()
+          return
+        }
+        const x = todo[idx]
+        const hasVer = x.targetVersion !== undefined && x.targetVersion !== null && String(x.targetVersion).trim() !== ''
+        try {
+          const v = hasVer
+            ? await verifyNpmPackage(x.name, String(x.targetVersion).trim(), verifyOpts)
+            : await verifyNpmPackage(x.name, undefined, verifyOpts)
+          verifiedList[idx] = { name: x.name, version: v.version, spec: x.name + '@' + v.version }
+        } catch (err) {
+          if (!firstError) {
+            firstError = err
+            batchAbort.abort()
+          }
+          return
+        }
+      }
+    }
+    const limit = Math.min(4, todo.length)
+    const workers = []
+    for (let i = 0; i < limit; i++) workers.push(worker())
+    try {
+      await Promise.all(workers)
+    } finally {
+      if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort)
+    }
+    if (firstError) throw firstError
     specs = verifiedList.map((x) => x.spec)
     log('batch installing ' + specs.join(', ') + '（单次 pnpm 批量安装）…')
     const cliOpts = { signal: opts.signal, onOutput: opts.onOutput }
@@ -1128,8 +1230,9 @@ async function installBatch(items, opts = {}) {
       const builds = Array.isArray(env.builds) ? env.builds : []
       if (builds.length > 0 && builds.every((spec) => isBuildAllowed(spec, allowlist))) {
         let approval
-        try { approval = await approveBuilds(builds) }
+        try { approval = await approveBuilds(builds, { signal: opts.signal }) }
         catch (approvalError) { approval = { ok: false, error: (approvalError && approvalError.message) || String(approvalError) } }
+        if (approval && approval.cancelled) { clearBusy(); return { ok: false, cancelled: true, error: '安装已取消' } }
         if (approval.ok) {
           const retryTimeoutMs = Number(opts.retryTimeoutMs) > 0 ? opts.retryTimeoutMs : POST_APPROVAL_RETRY_TIMEOUT_MS
           try {
@@ -1173,6 +1276,8 @@ async function installBatch(items, opts = {}) {
             error = retryError
             env = classifyEnvFailure((retryError && retryError.output) || (retryError && retryError.message) || String(retryError))
           }
+        } else if (approval && approval.error) {
+          error = new Error(((error && error.message) || String(error)) + '（自动允许构建脚本失败：' + approval.error + '）')
         }
       }
     }
@@ -1240,6 +1345,8 @@ module.exports = {
   stateOf, // 测试用：进程内瞬时状态（含 lastChange/lastChangeAt）
   installedPackageVersion,
   verifyNpmPackage,
+  clearRecentVerified,
+  RECENT_VERIFY_TTL_MS,
   // 纯函数（测试用）
   pluginStateOf,
   verifyNpmManifestShape,

@@ -85,7 +85,9 @@ function collectReport(p = {}) {
   }
   let body = parts.join('\n')
   if (Buffer.byteLength(body, 'utf8') > REPORT_MAX_BYTES) {
-    body = body.slice(0, REPORT_MAX_BYTES - 400) + '\n\n…（诊断报告超出长度上限，已截断）'
+    const suffix = '\n\n…（诊断报告超出长度上限，已截断）'
+    const budget = Math.max(0, REPORT_MAX_BYTES - Buffer.byteLength(suffix, 'utf8'))
+    body = Buffer.from(body, 'utf8').subarray(0, budget).toString('utf8').replace(/\uFFFD+$/u, '') + suffix
   }
   return redact(body)
 }

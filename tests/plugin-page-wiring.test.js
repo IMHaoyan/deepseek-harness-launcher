@@ -465,6 +465,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   assert.equal(registry.length, 13, '推荐插件（npm 分发）应为 13 个（4 个默认代装 + 9 个手动项；MCP Lens/电脑操作/划线提问/旧桥接已摘出）')
   assert.equal(new Set(registry.map((d) => d.id)).size, registry.length, '插件 id 必须唯一')
   assert.equal(new Set(registry.map((d) => d.order)).size, registry.length, '卡片顺序 order 必须唯一')
+  assert.equal(registry.find((d) => d.id === 'sidechat').official, undefined, '侧边对话（officialDsh）不应声明 official')
   for (const d of registry) {
     for (const field of ['id', 'order', 'npm', 'name', 'subtitle', 'description', 'icon', 'category']) {
       assert.ok(String(d[field] === undefined ? '' : d[field]).trim() !== '', `${d.id} 缺少字段 ${field}`)
@@ -654,7 +655,7 @@ test('推荐插件注册表：真注册表 → 真卡片目录 + 真默认代装
   assert.deepEqual(tagKeys('agent-bridge'), ['preinstall'], 'Agent 接入：只有 DSHL 预装')
   assert.deepEqual(tagKeys('usage-billing'), ['preinstall'])
   assert.deepEqual(tagKeys('better-sidebar'), ['official'], '增强侧边栏是手动安装项，只挂官方推荐')
-  assert.deepEqual(tagKeys('sidechat'), ['official'], '侧边对话是官方包的手动安装项，只挂官方推荐')
+  assert.deepEqual(tagKeys('sidechat'), [], '官方实验包不挂官方推荐（官方推荐只给开发者指定的第三方包）')
   assert.deepEqual(tagKeys('context'), ['official'], '上下文洞察同上')
   for (const id of ['codex-ui', 'chat-import', 'image-gen', 'archive-manager', 'browser-cdp']) {
     assert.deepEqual(tagKeys(id), [], id + '：两枚归属标签都不带（落进「其它收录」与「全部」，不进预装/官方推荐）')

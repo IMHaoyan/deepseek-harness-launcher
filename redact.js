@@ -15,6 +15,10 @@ const RE_HEX = /\b[0-9a-fA-F]{32,}\b/g
 const RE_B64 = /(?<![:/\\])\b(?=[A-Za-z0-9+/]{32,}={0,2}\b)(?=[A-Za-z0-9+/]*[A-Za-z])(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{32,}={0,2}\b/g
 // URL 内联凭据 user:pass@
 const RE_URL_CRED = /(https?:\/\/)([^@\s/:]+):([^@\s/]+)@/g
+// JSON 引号包裹的鉴权头（如 "x-api-key": "secret" / "authorization": "Bearer ..."）
+const RE_JSON_AUTH_HEADER = /(["'](?:authorization|proxy-authorization|x-api-key|api-key|apikey)["']\s*:\s*["'])(?:[A-Za-z][\w-]*\s+)?([^"'\r\n]{4,})(["'])/gi
+// 飞书机器人 webhook 密钥路径
+const RE_FEISHU_HOOK = /(https?:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/)[^\s"'<>]+/gi
 // 鉴权头：值整段替换（含 token/bearer/basic 等 scheme 前缀）。组1 = 头部名与冒号/等号，用于 $1***
 const RE_AUTH_HEADER = /((?:authorization|proxy-authorization|x-api-key|api-key|apikey)\s*[:=]\s*)(?:[A-Za-z][\w-]*\s+)?([^\s;,'"]{4,})/gi
 // Cookie / Set-Cookie：整段值替换（多值 `a=b; sessionid=…` 也要一起吃掉）
@@ -33,8 +37,10 @@ function redact(text) {
   if (typeof text !== 'string' || text.length === 0) return text
   let s = text
   s = s.replace(RE_URL_CRED, '$1***@')
+  s = s.replace(RE_FEISHU_HOOK, '$1***')
   s = s.replace(RE_SK, 'sk-***')
   s = s.replace(RE_JWT, '***')
+  s = s.replace(RE_JSON_AUTH_HEADER, '$1***$3')
   s = s.replace(RE_AUTH_HEADER, '$1***')
   s = s.replace(RE_COOKIE, '$1***')
   s = s.replace(RE_BEARER, '$1***')

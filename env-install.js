@@ -20,6 +20,7 @@ const crypto = require('crypto')
 const { spawn, execFile } = require('child_process')
 const semver = require('semver')
 const envDetect = require('./env-detect') // 复用 engines 判据（Node 版本就绪范围），保证与探测侧单一事实源
+const { redact } = require('./redact')
 
 const IS_WIN = process.platform === 'win32'
 const DEFAULT_PNPM_VERSION = '11.8.0'
@@ -33,6 +34,10 @@ let onDoneFn = () => {}
 // 失败/取消回调：显式升级任务会先停服务，失败后要能把服务拉回来（主力失败恢复由 main.js 决策）
 let onFailFn = () => {}
 let saveConfigFn = () => {}
+// 可选回调：合并首次 UAC（在官方 MSI 提权进程里顺带加 Defender 排除项）与首装期预热插件版本缓存
+let getDefenderExclusionsFn = null
+let onDefenderAppliedFn = null
+let onDshInstallStartFn = null
 
 const INSTALL_LOG = 'dshl-logs/install.log' // 相对 HOME 的安装日志
 
@@ -46,6 +51,9 @@ function initInstaller(opts = {}) {
   if (opts.onDone) onDoneFn = opts.onDone
   if (typeof opts.onFail === 'function') onFailFn = opts.onFail
   if (typeof opts.saveConfig === 'function') saveConfigFn = opts.saveConfig
+  getDefenderExclusionsFn = typeof opts.getDefenderExclusions === 'function' ? opts.getDefenderExclusions : null
+  onDefenderAppliedFn = typeof opts.onDefenderApplied === 'function' ? opts.onDefenderApplied : null
+  onDshInstallStartFn = typeof opts.onDshInstallStart === 'function' ? opts.onDshInstallStart : null
 }
 
 function log(message) {
@@ -292,11 +300,24 @@ function installLogPath() {
   return path.join(HOME, INSTALL_LOG)
 }
 
-// 安装日志落盘（1MB 轮转，保留 3 份）
-function appendInstallLog(line) {
+// 安装日志批量落盘（1MB 轮转，保留 3 份；按 100ms 批次聚合写入，避免高频日志逐行同步 stat/mkdir/append 拖慢主线程）
+const INSTALL_LOG_FLUSH_MS = 100
+const INSTALL_LOG_MAX_BATCH = 64
+let installLogQueue = []
+let installLogTimer = null
+let installLogDirReady = ''
+
+function flushInstallLog() {
+  if (installLogTimer) { clearTimeout(installLogTimer); installLogTimer = null }
+  if (!installLogQueue.length) return
+  const chunk = installLogQueue.splice(0, installLogQueue.length).join('')
   try {
     const file = installLogPath()
-    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const dir = path.dirname(file)
+    if (installLogDirReady !== dir) {
+      fs.mkdirSync(dir, { recursive: true })
+      installLogDirReady = dir
+    }
     try {
       if (fs.statSync(file).size > 1024 * 1024) {
         for (let i = 2; i >= 1; i--) {
@@ -305,7 +326,24 @@ function appendInstallLog(line) {
         try { fs.renameSync(file, `${file}.1`) } catch { /* noop */ }
       }
     } catch { /* 文件不存在 */ }
-    fs.appendFileSync(file, `[${new Date().toLocaleString('sv-SE', { hour12: false })}] ${line}\n`)
+    fs.appendFileSync(file, chunk)
+  } catch {
+    // 日志目录被删或临时不可写时重置缓存，下次写入自动重新 mkdirSync（不永久静默丢日志）
+    installLogDirReady = ''
+  }
+}
+
+function appendInstallLog(line) {
+  try {
+    installLogQueue.push(`[${new Date().toLocaleString('sv-SE', { hour12: false })}] ${redact(String(line == null ? '' : line))}\n`)
+    if (installLogQueue.length >= INSTALL_LOG_MAX_BATCH) {
+      flushInstallLog()
+      return
+    }
+    if (!installLogTimer) {
+      installLogTimer = setTimeout(flushInstallLog, INSTALL_LOG_FLUSH_MS)
+      if (typeof installLogTimer.unref === 'function') installLogTimer.unref()
+    }
   } catch { /* noop */ }
 }
 
@@ -368,13 +406,16 @@ function downloadStallMs() {
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_DL_STALL_MS
 }
 
-function downloadToFile(url, dest, onProgress, abortRef) {
+function downloadToFile(url, dest, onProgress, abortRef, depth = 0) {
+  if (depth > 5) return Promise.reject(new Error(`重定向次数过多：${url}`))
   return new Promise((resolve, reject) => {
     const httpMod = (() => { try { return require(url.startsWith('https:') ? 'https' : 'http') } catch { return null } })()
     const stallMs = downloadStallMs()
     let settled = false
     let stallTimer = null
     let current = null
+    let activeWs = null
+    const closeWs = () => { if (activeWs) { try { activeWs.destroy() } catch { /* noop */ } activeWs = null } }
     const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null } }
     const done = (err, bytes) => {
       if (settled) return
@@ -384,11 +425,15 @@ function downloadToFile(url, dest, onProgress, abortRef) {
     }
     const fail = (err) => {
       clearStall()
+      closeWs()
       try { fs.unlinkSync(dest) } catch { /* noop */ }
       done(err)
     }
-    const abort = () => { try { if (current) current.destroy ? current.destroy() : current.abort() } catch { /* noop */ } }
-    abortRef.onAbort = abort
+    const abort = () => {
+      closeWs()
+      try { if (current) current.destroy ? current.destroy() : current.abort() } catch { /* noop */ }
+    }
+    if (abortRef) abortRef.onAbort = abort
     // 收到任何数据都重置计时；到点还没数据 = 停滞（含"连上但首字节不来"）
     const armStall = () => {
       clearStall()
@@ -402,23 +447,25 @@ function downloadToFile(url, dest, onProgress, abortRef) {
       current = netMod.request(url)
       current.on('response', (res) => {
         const code = res.statusCode
-        const loc = res.headers.location && String(res.headers.location[0] || res.headers.location)
+        const rawLoc = res.headers.location
+        const loc = rawLoc && String(Array.isArray(rawLoc) ? rawLoc[0] : rawLoc)
         if ([301, 302, 303, 307, 308].includes(code) && loc) {
           try { res.resume() } catch { /* noop */ }
           clearStall()
           settled = true // 结果由内层下载决定
-          abortRef.onAbort = null
-          resolve(downloadToFile(new URL(loc, url).toString(), dest, onProgress, abortRef))
+          if (abortRef) abortRef.onAbort = null
+          resolve(downloadToFile(new URL(loc, url).toString(), dest, onProgress, abortRef, depth + 1))
           return
         }
         if (code !== 200) { try { res.resume() } catch { /* noop */ } return fail(new Error(`HTTP ${code} ${url}`)) }
         const total = Number(res.headers['content-length'] || 0) || 0
         let got = 0
         const ws = fs.createWriteStream(dest)
+        activeWs = ws
         ws.on('error', (e) => fail(e))
         res.on('data', (chunk) => { got += chunk.length; armStall(); try { ws.write(chunk) } catch { /* noop */ } if (onProgress) onProgress(got, total) })
-        res.on('end', () => { try { ws.end(() => done(null, got)) } catch { done(null, got) } })
-        res.on('error', (e) => { try { ws.destroy() } catch { /* noop */ } fail(e) })
+        res.on('end', () => { activeWs = null; try { ws.end(() => done(null, got)) } catch { done(null, got) } })
+        res.on('error', (e) => { closeWs(); fail(e) })
       })
       current.on('error', (e) => fail(e))
       armStall() // 连接/首字节也计入停滞窗口
@@ -591,13 +638,84 @@ function verifyUpgradedNode(input) {
 async function runElevatedMsi(msiPath, logPath, opts = {}) {
   const ps = (p) => String(p).replace(/'/g, "''")
   const resultFile = path.join(os.tmpdir(), `dshl-msi-${process.pid}-${Date.now()}.txt`)
-  // 内层脚本在**提权进程**里执行：msiexec 与 Corepack 残留清理都在同一个管理员会话中完成。
+  // 内层脚本在**提权进程**里执行：Defender 排除项、msiexec 与 Corepack 残留清理都在同一个管理员会话中完成。
   // 不能写成 "Start-Process msiexec -Verb RunAs" 之后在非提权父进程里删文件 —— 那样只有
   // msiexec 是管理员，清理仍会因 Program Files 权限失败（本地管理员环境测不出来）。
-  const elevatedScript = [
+  const elevatedScript = buildElevatedMsiScript({
+    msiPath,
+    logPath,
+    resultFile,
+    defenderExclusions: opts.defenderExclusions,
+  })
+  const elevatedB64 = Buffer.from(elevatedScript, 'utf16le').toString('base64')
+  const outer = [
     `$r = '${ps(resultFile)}'`,
     'try {',
-    `  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i','${ps(msiPath)}','/qn','/norestart','/l*v','${ps(logPath)}') -Wait -PassThru`,
+    // 整段脚本一次提权：只有一个 UAC 提示，且清理与排除项添加确实在管理员上下文里。
+    `  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${elevatedB64}') -Verb RunAs -Wait -PassThru`,
+    `  if (-not (Test-Path -LiteralPath $r)) { 'CANCELLED=提权进程未返回结果' | Out-File -FilePath $r -Encoding utf8 }`,
+    `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 }`,
+  ].join('; ')
+  const b64 = Buffer.from(outer, 'utf16le').toString('base64')
+  const timeoutMs = opts.timeoutMs || 30 * 60 * 1000
+  let abortChild = () => {}
+  const cancelRun = () => { try { abortChild() } catch { /* noop */ } }
+  if (typeof opts.onAbort === 'function') opts.onAbort(cancelRun)
+  const outcome = await awaitWithTimeout(
+    runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], {
+      timeout: timeoutMs,
+      onAbort: (fn) => { abortChild = fn },
+    }),
+    timeoutMs,
+    cancelRun,
+  )
+  const timedOut = outcome.timedOut === true
+  let text = ''
+  try { text = fs.readFileSync(resultFile, 'utf8').trim() } catch { /* 无结果文件 */ }
+  try { fs.unlinkSync(resultFile) } catch { /* noop */ }
+  const codeMatch = /CODE=(-?\d+)/.exec(text)
+  const cleanupMatch = /CLEANUP=([^\r\n]*)/.exec(text)
+  const defenderMatch = /DEFENDER=([^\r\n]*)/.exec(text)
+  const cancelledByUser = /CANCELLED=/.test(text)
+  const result = interpretMsiResult(codeMatch ? codeMatch[1] : NaN, cancelledByUser)
+  result.cleanup = cleanupMatch ? cleanupMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : []
+  result.cleanupKnown = !!cleanupMatch
+  result.defender = defenderMatch ? defenderMatch[1].trim() : ''
+  // 超时且没拿到退出码 → 这是「等不到授权」，不是「用户点了取消」
+  if (timedOut && !codeMatch) {
+    result.ok = false
+    result.cancelled = false
+    result.timedOut = true
+    result.detail = `等待管理员授权超时（${Math.round((opts.timeoutMs || 30 * 60 * 1000) / 1000)} 秒未返回）`
+  }
+  return result
+}
+
+// 组装提权 PowerShell 脚本（纯函数，便于测试）：
+//   1) 若有待补齐的 Defender 排除路径，先在同一管理员会话内尝试添加（独立 try/catch：Win11 篡改保护拒绝也绝不阻断 MSI）；
+//      让排除项在 MSI 与后续 4 万+ DSH 文件落盘之前生效，同时将 2 次 UAC 合并为 1 次；
+//   2) msiexec 使用 `/l*` 代替 `/l*v`：保留状态/错误/警告/属性等全部排障信息，去掉逐行 verbose 刷盘；
+//   3) 安装成功后同一管理员上下文内清理旧版 Corepack 遗留的 pnpm shim。
+function buildElevatedMsiScript(opts = {}) {
+  const ps = (p) => String(p).replace(/'/g, "''")
+  const msiPath = String(opts.msiPath || '')
+  const logPath = String(opts.logPath || '')
+  const resultFile = String(opts.resultFile || '')
+  const safeExclusions = [...new Set((Array.isArray(opts.defenderExclusions) ? opts.defenderExclusions : [])
+    .map((p) => String(p || '').trim())
+    .filter((p) => absoluteWindowsDirectory(p)))]
+  const lines = [
+    `$r = '${ps(resultFile)}'`,
+    'try {',
+  ]
+  if (safeExclusions.length) {
+    const arr = safeExclusions.map((p) => `'${ps(p)}'`).join(',')
+    lines.push(
+      `  try { Add-MpPreference -ExclusionPath @(${arr}) -ErrorAction Stop; 'DEFENDER=OK' | Out-File -FilePath $r -Encoding utf8 -Append } catch { ('DEFENDER=ERR:' + $_.Exception.Message) | Out-File -FilePath $r -Encoding utf8 -Append }`,
+    )
+  }
+  lines.push(
+    `  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i','${ps(msiPath)}','/qn','/norestart','/l*','${ps(logPath)}') -Wait -PassThru`,
     // Node 25/26 不再内置 Corepack：MSI major upgrade 会留下旧版 shim（内容指向 node_modules/corepack/dist/pnpm.js），
     // 它们排在 PATH 前面遮蔽全局 pnpm。判据必须同时是"标准 shim 形状 + 目标确实不存在 + 小文件"。
     '  if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {',
@@ -619,50 +737,13 @@ async function runElevatedMsi(msiPath, logPath, opts = {}) {
     '          }',
     '        }',
     '      }',
-    `      ('CLEANUP=' + ($removed -join ',')) | Out-File -FilePath $r -Encoding utf8`,
+    `      ('CLEANUP=' + ($removed -join ',')) | Out-File -FilePath $r -Encoding utf8 -Append`,
     '    }',
     '  }',
     `  ('CODE=' + $p.ExitCode) | Out-File -FilePath $r -Encoding utf8 -Append`,
-    `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 }`,
-  ].join('; ')
-  const elevatedB64 = Buffer.from(elevatedScript, 'utf16le').toString('base64')
-  const outer = [
-    `$r = '${ps(resultFile)}'`,
-    'try {',
-    // 整段脚本一次提权：只有一个 UAC 提示，且清理确实在管理员上下文里。
-    `  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${elevatedB64}') -Verb RunAs -Wait -PassThru`,
-    `  if (-not (Test-Path -LiteralPath $r)) { 'CANCELLED=提权进程未返回结果' | Out-File -FilePath $r -Encoding utf8 }`,
-    `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 }`,
-  ].join('; ')
-  const b64 = Buffer.from(outer, 'utf16le').toString('base64')
-  const timeoutMs = opts.timeoutMs || 30 * 60 * 1000
-  let abortChild = () => {}
-  const outcome = await awaitWithTimeout(
-    runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], {
-      timeout: timeoutMs,
-      onAbort: (fn) => { abortChild = fn },
-    }),
-    timeoutMs,
-    () => { try { abortChild() } catch { /* noop */ } },
+    `} catch { 'CANCELLED=' + $_.Exception.Message | Out-File -FilePath $r -Encoding utf8 -Append }`,
   )
-  const timedOut = outcome.timedOut === true
-  let text = ''
-  try { text = fs.readFileSync(resultFile, 'utf8').trim() } catch { /* 无结果文件 */ }
-  try { fs.unlinkSync(resultFile) } catch { /* noop */ }
-  const codeMatch = /CODE=(-?\d+)/.exec(text)
-  const cleanupMatch = /CLEANUP=([^\r\n]*)/.exec(text)
-  const cancelledByUser = /CANCELLED=/.test(text)
-  const result = interpretMsiResult(codeMatch ? codeMatch[1] : NaN, cancelledByUser)
-  result.cleanup = cleanupMatch ? cleanupMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : []
-  result.cleanupKnown = !!cleanupMatch
-  // 超时且没拿到退出码 → 这是「等不到授权」，不是「用户点了取消」
-  if (timedOut && !codeMatch) {
-    result.ok = false
-    result.cancelled = false
-    result.timedOut = true
-    result.detail = `等待管理员授权超时（${Math.round((opts.timeoutMs || 30 * 60 * 1000) / 1000)} 秒未返回）`
-  }
-  return result
+  return lines.join('; ')
 }
 
 // ---------- 各阶段实现 ----------
@@ -783,6 +864,30 @@ function bundledNodeDist(range) {
   return null
 }
 
+// 内置的固定版本 pnpm 离线包（纯函数筛选 + 目录查找；版本必须精确一致）
+function pickBundledPnpmFile(names, expectedVersion) {
+  const target = String(expectedVersion || '').trim()
+  if (!target) return null
+  const want = `pnpm-${target}.tgz`
+  return (names || []).includes(want) ? { file: want, ver: target } : null
+}
+
+function bundledPnpmTgz(expectedVersion) {
+  const ver = String(expectedVersion || Config.pnpmVersion || DEFAULT_PNPM_VERSION).trim()
+  if (!ver) return null
+  for (const dir of nodeDistDirs()) {
+    try {
+      const hit = pickBundledPnpmFile(fs.readdirSync(dir), ver)
+      if (!hit) continue
+      const tgzPath = path.join(dir, hit.file)
+      const shaFile = tgzPath + '.sha256'
+      const expected = fs.existsSync(shaFile) ? fs.readFileSync(shaFile, 'utf8').trim().split(/\s+/)[0] : ''
+      return { tgzPath, ver: hit.ver, expected }
+    } catch { /* 换下一个位置 */ }
+  }
+  return null
+}
+
 function sha256Of(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
@@ -858,7 +963,12 @@ async function installNodeViaMsi(job, onInstallStart, opts = {}) {
   try {
     acquired = await acquireNodeMsi(job)
   } catch (e) {
+    if (e && e.cancelled) throw e
     return { ok: false, detail: '官方安装包获取失败：' + (e && e.message ? e.message : String(e)), cancelled: false, policy: false }
+  }
+  if (job.aborted) {
+    if (acquired.temp) { try { fs.unlinkSync(acquired.msiPath) } catch { /* noop */ } }
+    throw job.cancelledError()
   }
   const upgradeFrom = opts.upgradeFrom ? String(opts.upgradeFrom).trim().replace(/^v/i, '') : ''
   if (upgradeFrom) {
@@ -870,9 +980,31 @@ async function installNodeViaMsi(job, onInstallStart, opts = {}) {
     }
     job.logLine(`官方 MSI major upgrade：v${upgradeFrom} → v${acquired.ver}（Windows Installer 会先移除旧产品再装新版本）`)
   }
-  job.logLine('运行官方 Node.js 安装包（msiexec /qn，会弹出一次管理员授权）…')
-  const r = await runElevatedMsi(acquired.msiPath, msiLog, { timeoutMs: opts.timeoutMs })
+  // 合并首次 UAC：在 MSI 提权前查出缺失的 Defender 排除项，一并交给同一次管理员会话添加，
+  // 让排除项在后续 4 万+ DSH 文件落盘前生效且只弹一次 UAC（查询失败不阻断 MSI）。
+  let defenderExclusions = []
+  if (getDefenderExclusionsFn) {
+    try {
+      const list = await getDefenderExclusionsFn()
+      if (Array.isArray(list)) defenderExclusions = list.filter((p) => typeof p === 'string' && p.trim())
+    } catch (e) {
+      job.logLine('跳过合并 Defender 排除项（读取失败）：' + ((e && e.message) || String(e)))
+    }
+  }
+  if (job.aborted) {
+    if (acquired.temp) { try { fs.unlinkSync(acquired.msiPath) } catch { /* noop */ } }
+    throw job.cancelledError()
+  }
+  job.logLine(defenderExclusions.length
+    ? `运行官方 Node.js 安装包（msiexec /qn，同步申请 Defender 排除项 ${defenderExclusions.length} 项，仅弹一次管理员授权）…`
+    : '运行官方 Node.js 安装包（msiexec /qn，会弹出一次管理员授权）…')
+  const r = await runElevatedMsi(acquired.msiPath, msiLog, { timeoutMs: opts.timeoutMs, defenderExclusions, onAbort: job.setAbort })
   if (acquired.temp) { try { fs.unlinkSync(acquired.msiPath) } catch { /* noop */ } }
+  if (job.aborted) throw job.cancelledError()
+  if (r.defender) {
+    job.logLine(`Defender 排除项（同次管理员授权）：${r.defender === 'OK' ? '已添加' : r.defender}`)
+    if (onDefenderAppliedFn) { try { onDefenderAppliedFn(r.defender) } catch { /* noop */ } }
+  }
   job.logLine(`官方安装包结果：${r.detail}（详细日志：${msiLog}）`)
   // 清理是在提权进程里做的；只把"确实删掉了什么"如实写进日志（没发现就不占版面）。
   if (r.cleanupKnown && r.cleanup && r.cleanup.length) {
@@ -1097,6 +1229,7 @@ function npmCliFor(nodeBin) {
 
 function runNpmInstall(job, nodeBin, npmCli, args) {
   return new Promise((resolve, reject) => {
+    if (job.aborted) return reject(job.cancelledError())
     // 关键：把 Node 可执行文件所在目录注入子进程 PATH。
     // 无系统 Node 的干净机器上，koffi/node-pty 等原生包的生命周期脚本以 `cmd /c node xxx.js` 执行，
     // 找不到 node 会报 "'node' 不是内部或外部命令"（npm 退出码 1）。
@@ -1109,7 +1242,7 @@ function runNpmInstall(job, nodeBin, npmCli, args) {
       } else if (IS_WIN) {
         // cmd.exe 兜底：首 token（程序名）不加引号（cmd /s /c 会剥字符串首尾引号，加引号会把 npm 变成 npm"），
         // 仅对含空格/& 的参数加引号
-        const cmdLine = args.map((a, i) => {
+        const cmdLine = ['npm', ...args].map((a, i) => {
           const s = String(a).replace(/"/g, '\\"')
           return i === 0 ? s : (/\s|&/.test(s) ? `"${s}"` : s)
         }).join(' ')
@@ -1136,7 +1269,48 @@ function runNpmInstall(job, nodeBin, npmCli, args) {
   })
 }
 
-// ---------- npm 安装（统一渠道：npmmirror 镜像优先，失败回退 npm 官方源） ----------
+// ---------- npm 安装（统一渠道：记住上次成功源优先，默认 npmmirror 优先、官方回退） ----------
+
+const DEFAULT_NPM_REGISTRIES = ['https://registry.npmmirror.com', null]
+const NPM_MAX_SOCKETS = 50
+
+// npm 源尝试顺序（纯函数，与 dsh-update.js 同口径）：
+//   - 用户显式配置了 npmRegistry → 只用它；
+//   - 否则默认 npmmirror 优先、官方源回退；若 dshRegistryOk 记住上次成功的源则提到最前。
+function npmInstallRegistries(cfg = Config) {
+  const c = cfg || {}
+  if (c.npmRegistry) return [c.npmRegistry]
+  const ok = String(c.dshRegistryOk || '')
+  const preferred = ok === 'default' ? null : ok
+  if (preferred === '' || !DEFAULT_NPM_REGISTRIES.some((r) => r === preferred)) return [...DEFAULT_NPM_REGISTRIES]
+  return [preferred, ...DEFAULT_NPM_REGISTRIES.filter((r) => r !== preferred)]
+}
+
+function noteNpmRegistryOk(registry) {
+  const val = registry || 'default'
+  if (!Config || Config.dshRegistryOk === val) return
+  Config.dshRegistryOk = val
+  try { saveConfigFn() } catch { /* 记不上不影响本次安装 */ }
+}
+
+// 统一构造 npm install 参数（纯函数，便于测试）：
+//   - --maxsockets=50：面对 DSH 800+ 传递依赖包，把并发从 npm 默认 15 提高到 50，明显缩短 packument/tarball 拉取；
+//   - --loglevel=notice / --progress=false / --no-update-notifier：去掉 info 级数千行 http fetch 日志与更新检查开销；
+//   - 严禁传 --prefer-offline（新版本刚发布时缓存里是旧依赖列表，会导致 ETARGET/notarget）。
+function buildNpmInstallArgs(opts = {}) {
+  const o = opts || {}
+  const args = ['install']
+  if (o.global) args.push('-g')
+  if (o.prefix) args.push('--prefix', o.prefix)
+  if (o.offline) args.push('--offline')
+  args.push('--no-audit', '--no-fund', '--no-update-notifier', '--progress=false', '--loglevel=notice')
+  if (!o.offline) {
+    args.push(`--maxsockets=${NPM_MAX_SOCKETS}`)
+    if (o.registry) args.push('--registry', o.registry)
+  }
+  if (o.spec) args.push(o.spec)
+  return args
+}
 
 // npm 双源安装循环：返回 true/false
 async function npmInstallTo(job, nodeBin, prefix, spec) {
@@ -1150,24 +1324,25 @@ async function npmInstallTo(job, nodeBin, prefix, spec) {
     } catch { /* 忽略，走 cmd.exe 兜底 */ }
   }
   if (!npmCli) job.logLine('警告：所选 Node 未内置 npm，回退到 PATH 中的 npm 命令')
-  const registries = Config.npmRegistry ? [Config.npmRegistry] : ['https://registry.npmmirror.com', null]
-  for (const registry of registries) {
+  const registries = npmInstallRegistries()
+  for (let i = 0; i < registries.length; i++) {
+    const registry = registries[i]
+    const next = registries[i + 1]
     if (job.aborted) throw job.cancelledError()
-    const args = ['install', '--prefix', prefix, '--no-audit', '--no-fund', '--loglevel=info']
-    if (registry) args.push('--registry', registry)
-    args.push(spec)
+    const args = buildNpmInstallArgs({ global: false, prefix, registry, spec })
     job.logLine(`npm install（registry=${registry || '默认'}）：${spec}`)
     try {
       await runNpmInstall(job, nodeBin, npmCli, args)
+      noteNpmRegistryOk(registry)
       return true
     } catch (e) {
-      job.logLine(`npm 安装失败（registry=${registry || '默认'}）：${e.message}${registry ? '，回退官方源重试' : ''}`)
+      job.logLine(`npm 安装失败（registry=${registry || '默认'}）：${e.message}${next !== undefined ? `，改用 ${next || '默认源'} 重试` : ''}`)
     }
   }
   return false
 }
 
-// 全局 npm 安装：npm i -g --prefix <全局根> @deepseek-ai/dsh@<ver>（npmmirror 优先、官方回退）
+// 全局 npm 安装：npm i -g --prefix <全局根> @deepseek-ai/dsh@<ver>（记住的成功源 / npmmirror 优先、官方回退）
 // 返回全局根（<root>/node_modules/@deepseek-ai/dsh 即安装处）；已装同版本时跳过
 async function installDshGlobal(job, nodeBin, globalRoot) {
   const version = (job.opts && job.opts.dshVersion) || Config.dshVersion || 'latest' // 无指定版本一律装 latest（首次安装不落老版本）
@@ -1189,7 +1364,7 @@ async function installDshGlobal(job, nodeBin, globalRoot) {
   } catch (e) {
     throw new Error(`npm 全局目录不可写：${globalRoot}（${e.message}）`)
   }
-  const registries = Config.npmRegistry ? [Config.npmRegistry] : ['https://registry.npmmirror.com', null]
+  const registries = npmInstallRegistries()
   let lastErr = null
   // 解析 npm CLI：nodeBin 可能是 PATH 上的裸 'node'，先解析真实可执行路径再找同目录 npm-cli.js
   let npmCli = npmCliFor(nodeBin)
@@ -1201,21 +1376,22 @@ async function installDshGlobal(job, nodeBin, globalRoot) {
     } catch { /* 忽略，走 cmd.exe 兜底 */ }
   }
   if (!npmCli) job.logLine('警告：所选 Node 未内置 npm，回退到 PATH 中的 npm 命令')
-  for (const registry of registries) {
+  for (let i = 0; i < registries.length; i++) {
+    const registry = registries[i]
+    const next = registries[i + 1]
     if (job.aborted) throw job.cancelledError()
-    const args = ['install', '-g', '--prefix', globalRoot, '--no-audit', '--no-fund', '--loglevel=info']
-    if (registry) args.push('--registry', registry)
-    args.push(spec)
+    const args = buildNpmInstallArgs({ global: true, prefix: globalRoot, registry, spec })
     job.logLine(`npm install -g（registry=${registry || '默认'}）：${spec} → ${globalRoot}`)
     try {
       await runNpmInstall(job, nodeBin, npmCli, args)
       if (!fs.existsSync(binPath)) throw new Error(`安装后未找到 ${binPath}`)
       job.logLine(`全局 npm 安装完成：${pkgDir}`)
+      noteNpmRegistryOk(registry)
       rememberGlobalRoot(globalRoot)
       return globalRoot
     } catch (e) {
       lastErr = e
-      job.logLine(`npm install -g 失败（registry=${registry || '默认'}）：${e.message}${registry ? '，回退官方源重试' : ''}`)
+      job.logLine(`npm install -g 失败（registry=${registry || '默认'}）：${e.message}${next !== undefined ? `，改用 ${next || '默认源'} 重试` : ''}`)
     }
   }
   throw lastErr || new Error('npm install -g 失败')
@@ -1303,25 +1479,63 @@ async function installPnpmGlobal(job, nodeBin, globalRoot, expectedVersion) {
     } catch { /* 忽略，走 cmd.exe 兜底 */ }
   }
   if (!npmCli) job.logLine('警告：所选 Node 未内置 npm，回退到 PATH 中的 npm 命令')
-  const registries = Config.npmRegistry ? [Config.npmRegistry] : ['https://registry.npmmirror.com', null]
-  let lastErr = null
-  for (const registry of registries) {
+  if (job.aborted) throw job.cancelledError()
+  // 快路径：内置离线 pnpm tarball（免联网、1~4 秒完成；SHA256 校验失败或安装异常自动回退联网）
+  const bundled = bundledPnpmTgz(expectedVersion)
+  if (bundled) {
     if (job.aborted) throw job.cancelledError()
-    const args = ['install', '-g', '--prefix', globalRoot, '--no-audit', '--no-fund', '--loglevel=info']
-    if (registry) args.push('--registry', registry)
-    args.push('pnpm@' + expectedVersion)
+    let shaOk = true
+    if (bundled.expected) {
+      try {
+        shaOk = sha256Of(bundled.tgzPath).toLowerCase() === bundled.expected.toLowerCase()
+      } catch { shaOk = false }
+      if (!shaOk) job.logLine(`内置 pnpm 离线包 SHA256 校验失败，回退在线安装：${bundled.tgzPath}`)
+    }
+    if (shaOk) {
+      const tmpDir = path.join(runtimeBase(), 'tmp')
+      const localTgz = path.join(tmpDir, `pnpm-${bundled.ver}-${Date.now()}.tgz`)
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true })
+        fs.copyFileSync(bundled.tgzPath, localTgz)
+        const offlineArgs = buildNpmInstallArgs({ global: true, prefix: globalRoot, offline: true, spec: localTgz })
+        job.logLine(`使用内置离线包安装 pnpm@${bundled.ver}（免下载）→ ${globalRoot}`)
+        await runNpmInstall(job, nodeBin, npmCli, offlineArgs)
+        const installedEntry = pnpmEntryFor(pkgDir)
+        if (!fs.existsSync(installedEntry)) throw new Error('离线安装后未找到 ' + installedEntry)
+        const got = await runPnpmEntryVersion(job, nodeBin, installedEntry)
+        if (got !== expectedVersion) throw new Error('pnpm 版本校验失败：期望 ' + expectedVersion + '，实际 ' + (got || '空'))
+        job.logLine('pnpm 离线安装完成：' + pkgDir)
+        prependProcessPath([globalRoot])
+        return globalRoot
+      } catch (e) {
+        if (e && e.cancelled) throw e
+        job.logLine('内置 pnpm 离线安装失败，回退联网安装：' + ((e && e.message) || String(e)))
+      } finally {
+        try { fs.unlinkSync(localTgz) } catch { /* noop */ }
+      }
+    }
+  }
+  const registries = npmInstallRegistries()
+  let lastErr = null
+  for (let i = 0; i < registries.length; i++) {
+    const registry = registries[i]
+    const next = registries[i + 1]
+    if (job.aborted) throw job.cancelledError()
+    const args = buildNpmInstallArgs({ global: true, prefix: globalRoot, registry, spec: 'pnpm@' + expectedVersion })
     job.logLine('npm install -g（registry=' + (registry || '默认') + '）：pnpm@' + expectedVersion + ' → ' + globalRoot)
     try {
       await runNpmInstall(job, nodeBin, npmCli, args)
-      if (!fs.existsSync(pnpmEntry)) throw new Error('安装后未找到 ' + pnpmEntry)
-      const got = await runPnpmEntryVersion(job, nodeBin, pnpmEntry)
+      const installedEntry = pnpmEntryFor(pkgDir)
+      if (!fs.existsSync(installedEntry)) throw new Error('安装后未找到 ' + installedEntry)
+      const got = await runPnpmEntryVersion(job, nodeBin, installedEntry)
       if (got !== expectedVersion) throw new Error('pnpm 版本校验失败：期望 ' + expectedVersion + '，实际 ' + (got || '空'))
       job.logLine('pnpm 全局安装完成：' + pkgDir)
+      noteNpmRegistryOk(registry)
       prependProcessPath([globalRoot])
       return globalRoot
     } catch (e) {
       lastErr = e
-      job.logLine('npm install -g pnpm 失败（registry=' + (registry || '默认') + '）：' + e.message + (registry ? '，回退官方源重试' : ''))
+      job.logLine('npm install -g pnpm 失败（registry=' + (registry || '默认') + '）：' + e.message + (next !== undefined ? `，改用 ${next || '默认源'} 重试` : ''))
     }
   }
   throw lastErr || new Error('npm install -g pnpm 失败')
@@ -1342,7 +1556,8 @@ async function ensureNodeBin(job, nodeBin) {
 }
 
 // 安装/对齐 pnpm：先看 PATH 上是否已命中期望版本；Corepack 可用时优先对齐，否则回退 npm 全局安装。
-async function installPnpm(job, nodeBin, preferredGlobalRoot) {
+async function installPnpm(job, nodeBin, preferredGlobalRoot, opts = {}) {
+  if (job.aborted) throw job.cancelledError()
   const expectedVersion = (job.opts && job.opts.pnpmVersion) || Config.pnpmVersion || DEFAULT_PNPM_VERSION
   const envDetect = require('./env-detect')
   let detected = await envDetect.detectPnpm({ expectedVersion })
@@ -1372,7 +1587,7 @@ async function installPnpm(job, nodeBin, preferredGlobalRoot) {
     }
   }
 
-  const globalRoot = preferredGlobalRoot || await resolveGlobalRoot(nodeBin)
+  const globalRoot = preferredGlobalRoot || await resolveGlobalRoot(nodeBin, opts)
   await installPnpmGlobal(job, nodeBin, globalRoot, expectedVersion)
   detected = await envDetect.detectPnpm({ expectedVersion })
   if (detected.status !== 'ok') {
@@ -1392,13 +1607,14 @@ function readInstalledVersion(pkgDir) {
 }
 
 // 解析 npm 全局根：优先"当前生效的那一份 DSH 所在的前缀"（装到哪儿就更新哪儿，避免两份 DSH）；
+// 迁移到官方 MSI 时忽略迁移前的旧用户级前缀（opts.ignoreLivePrefix），改按新 MSI 的真实 prefix 落位；
 // 没有已装全局版时按其真实 prefix（与用户命令行 npm 完全一致）；问不到才用默认值兜底
-async function resolveGlobalRoot(nodeBin) {
+async function resolveGlobalRoot(nodeBin, opts = {}) {
   if (process.env.DSHL_NPM_GLOBAL_ROOT) return process.env.DSHL_NPM_GLOBAL_ROOT // 测试覆盖
   // 已装的全局 DSH 优先：npm 的前缀与当前生效的安装可能不是同一个目录（zip 版 Node 与 MSI 混装、
   // PATH 顺序变化、用户改过 .npmrc prefix）——那时按 npm 前缀再装一份会出现两个 DSH，
   // "PATH 上生效的工具链唯一"就破了。形态不是 global（托管/npx/源码）时不受影响，走下面的 npm 前缀。
-  const live = liveGlobalPrefix()
+  const live = opts.ignoreLivePrefix ? '' : liveGlobalPrefix()
   if (live) {
     log('npm 全局根：沿用当前生效的全局安装 ' + live)
     return live
@@ -1406,7 +1622,9 @@ async function resolveGlobalRoot(nodeBin) {
   const fallback = npmGlobalRoot()
   const candidates = []
   try {
-    const r = await runExec('npm', ['config', 'get', 'prefix'], { timeout: 20000 })
+    const r = IS_WIN
+      ? await runExec('cmd.exe', ['/d', '/s', '/c', 'npm config get prefix'], { timeout: 20000 })
+      : await runExec('npm', ['config', 'get', 'prefix'], { timeout: 20000 })
     if (r.stdout && r.stdout.trim()) candidates.push(String(r.stdout).trim())
   } catch { /* 无系统 npm */ }
   if (nodeBin) {
@@ -1432,16 +1650,21 @@ async function installDshManaged(job, nodeBin) {
   try { fs.rmSync(freshDir, { recursive: true, force: true }) } catch { /* noop */ }
   try { fs.rmSync(oldDir, { recursive: true, force: true }) } catch { /* noop */ }
   fs.mkdirSync(path.dirname(freshDir), { recursive: true })
+  let movedOld = false
   try {
     const npmOk = await npmInstallTo(job, nodeBin, freshDir, spec)
     if (!npmOk) throw new Error('DSH 安装失败（npmmirror 镜像与 npm 官方源均未成功）')
     // 原子切换：旧版 → dsh-old（备份）→ dsh-new → dsh → 删除备份
-    if (fs.existsSync(dshDir)) fs.renameSync(dshDir, oldDir)
+    if (fs.existsSync(dshDir)) { fs.renameSync(dshDir, oldDir); movedOld = true }
     fs.renameSync(freshDir, dshDir)
+    movedOld = false
     try { fs.rmSync(oldDir, { recursive: true, force: true }) } catch { /* 备份删不掉不影响 */ }
     job.logLine('DSH 目录已原子切换完成')
     return dshDir
   } catch (e) {
+    if (movedOld && fs.existsSync(oldDir) && !fs.existsSync(dshDir)) {
+      try { fs.renameSync(oldDir, dshDir); job.logLine('DSH 切换失败，已自动回滚旧版目录') } catch { /* noop */ }
+    }
     try { fs.rmSync(freshDir, { recursive: true, force: true }) } catch { /* noop */ }
     throw e
   }
@@ -1486,12 +1709,13 @@ function cleanupLegacyDshInUserNodeDir(job, newPrefix) {
 // DSH 安装主入口：优先全局 npm（统一渠道）；失败回退托管目录（旧逻辑兜底）。
 // 返回 { prefix, kind }：prefix 是落位根（全局= npm 前缀，托管=托管包目录），kind 供后续步骤区分
 // （只有全局安装才有"npm 前缀目录要进用户 PATH"这一步）。
-async function installDsh(job, nodeBin, resolvedGlobalRoot) {
+async function installDsh(job, nodeBin, resolvedGlobalRoot, opts = {}) {
   try {
-    const globalRoot = resolvedGlobalRoot || await resolveGlobalRoot(nodeBin)
+    const globalRoot = resolvedGlobalRoot || await resolveGlobalRoot(nodeBin, opts)
     const prefix = await installDshGlobal(job, nodeBin, globalRoot)
     return { prefix, kind: 'global' }
   } catch (e) {
+    if (e && e.cancelled) throw e
     job.logLine(`全局 npm 安装失败（回退托管目录）：${e.message}`)
     return { prefix: await installDshManaged(job, nodeBin), kind: 'managed' }
   }
@@ -1523,6 +1747,7 @@ async function checkLandingFindable(job, kind, prefix, nodeBin) {
 }
 
 async function verifyDsh(job, nodeBin, prefix) {
+  if (job.aborted) throw job.cancelledError()
   const dshBin = path.join(prefix, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
   if (!fs.existsSync(dshBin)) throw new Error(`DSH 入口缺失：${dshBin}`)
   const res = await runExec(nodeBin, [dshBin, '--version'], { timeout: 60000, onAbort: job.setAbort })
@@ -1533,6 +1758,7 @@ async function verifyDsh(job, nodeBin, prefix) {
 }
 
 async function installPlugin(job) {
+  if (job.aborted) throw job.cancelledError()
   const src = ASSETS_DIR ? path.join(ASSETS_DIR, 'plugins', 'dsh-notify.mjs') : ''
   const dest = path.join(HOME, 'plugins', 'dsh-notify', 'dsh-notify.mjs')
   if (!src || !fs.existsSync(src)) throw new Error(`插件资产缺失：${src}`)
@@ -1551,8 +1777,8 @@ const KIND_LABELS = { source: '源码版', global: '全局 npm 安装', npx: 'np
 // dsh-npm 阶段预估耗时：默认种子值（npm 安装 3-6 分钟，取 4 分钟为种子；EWMA 学习后贴近本机真实水平）；
 // 真实耗时会在每台机器上持续学习（EWMA 平滑），首装之后即贴近本机真实水平
 const NPM_STAGE_ESTIMATE_MS = 240000
-// 各阶段名义耗时（与 buildStages 权重一致；Node 内置包解压秒级 → 名义 10s；dsh-npm 用学习值）
-const STAGE_NOMINAL_MS = { 'node-dl': 10000, 'node-ex': 10000, 'pnpm': 30000, 'dsh-npm': NPM_STAGE_ESTIMATE_MS, 'dsh-verify': 5000, 'plugin': 3000 }
+// 各阶段名义耗时（与 buildStages 权重一致；Node 内置包解压与离线 pnpm 秒级 → 名义 10s/5s；dsh-npm 用学习值）
+const STAGE_NOMINAL_MS = { 'node-dl': 10000, 'node-ex': 10000, 'pnpm': 5000, 'dsh-npm': NPM_STAGE_ESTIMATE_MS, 'dsh-verify': 5000, 'plugin': 3000 }
 
 // 进度展示缓动：当前为纯线性（EASE_MIX=0，显示=真实进度）。
 //   历史实验：'in'（加速冲线）/ 'inout'（两头慢）均因体感与剩余时间不一致被否——线性最诚实。
@@ -1894,7 +2120,18 @@ async function installNodeUserLevel(job, stageIdx, opts = {}) {
         job.enterStage(stageIdx('node-ex'))
       })
     } catch (e) {
-      if (backup) job.logLine('安装失败：旧目录保留在 ' + backup)
+      if (backup) {
+        if (!fs.existsSync(dest)) {
+          try {
+            fs.renameSync(backup, dest)
+            job.logLine('安装失败：已自动恢复原 Node 目录 ' + dest)
+          } catch {
+            job.logLine('安装失败：旧目录保留在 ' + backup)
+          }
+        } else {
+          job.logLine('安装失败：旧目录保留在 ' + backup)
+        }
+      }
       throw e
     }
     if (backup) {
@@ -1908,7 +2145,13 @@ async function installNodeUserLevel(job, stageIdx, opts = {}) {
     job.finishStage()
   }
   writeMsiEquivalentNpmrc(job, dest)
-  await addToUserPath(job, [dest, npmGlobalRoot()], { prepend: true })
+  const preservePathOrder = !!(opts.preservePathOrder || (job && job._preservePathOrder))
+  if (!preservePathOrder) {
+    await addToUserPath(job, [dest, npmGlobalRoot()], { prepend: true })
+  } else {
+    // 闸门免授权 / 版本管理器在场模式：不置顶用户 PATH 劫持现有 Node 顺序，仅确保全局包目录可用
+    await addToUserPath(job, [npmGlobalRoot()], { prepend: false })
+  }
   return nodeBin
 }
 
@@ -2100,7 +2343,8 @@ async function runJob(job) {
             : plan.reason.startsWith('version-manager-')
               ? `检测到版本管理器 ${plan.reason.replace('version-manager-', '')}：改走用户级安装，避免与它争 PATH`
               : '按配置走用户级安装')
-          nodeBin = await gateFallback
+          job._preservePathOrder = gateFallback || plan.reason.startsWith('version-manager-')
+          nodeBin = gateFallback
             ? await installNodeUserLevel(job, stageIdx, { force: true, targetMajor, range: engineRange, keepBackupWithGlobals: true })
             : await installNodeUserLevel(job, stageIdx)
           job.nodeInstallMode = 'zip-user'
@@ -2123,27 +2367,36 @@ async function runJob(job) {
       }
     }
     if (nodeBin) prependProcessPath([path.dirname(nodeBin), npmGlobalRoot()])
+    const prefixOpts = { ignoreLivePrefix: job.nodeInstallMode === 'msi' }
     if (job.items.includes('pnpm')) {
+      if (job.aborted) throw job.cancelledError()
       job.enterStage(stageIdx('pnpm'))
       nodeBin = await ensureNodeBin(job, nodeBin)
       // ensureNodeBin 之后 nodeBin 一定是绝对路径（裸 'node' 会被解析成真实 exe）→ 把它的目录补进进程 PATH，
       // 后续 npm 的原生模块生命周期脚本（cmd /c node …）才找得到 node
       if (nodeBin) prependProcessPath([path.dirname(nodeBin), npmGlobalRoot()])
-      globalRoot = await resolveGlobalRoot(nodeBin)
-      const pnpmResult = await installPnpm(job, nodeBin, globalRoot)
+      globalRoot = await resolveGlobalRoot(nodeBin, prefixOpts)
+      const pnpmResult = await installPnpm(job, nodeBin, globalRoot, prefixOpts)
       if (pnpmResult && pnpmResult.globalRoot) globalRoot = pnpmResult.globalRoot
+      // 独立安装/修复 pnpm 时（不含 dsh 阶段）也要保证全局根写入用户 PATH，确保新开终端可用
+      if (globalRoot && !job.items.includes('dsh')) {
+        await addToUserPath(job, [globalRoot], { prepend: false })
+      }
       job.finishStage()
     }
     if (job.items.includes('dsh')) {
+      if (job.aborted) throw job.cancelledError()
       job.enterStage(stageIdx('dsh-npm'))
       nodeBin = await ensureNodeBin(job, nodeBin)
+      // 通知上层（可异步预热预装插件版本元数据，与 DSH 下载并行，零阻塞）
+      if (onDshInstallStartFn) { try { onDshInstallStartFn(job) } catch { /* noop */ } }
       // 阶段时钟按本机预估耗时渐近爬升（CAP 98.5% 封顶，永不冻结），npm 真正完成时 finishStage 跳到阶段终点
       const npmT0 = Date.now()
       const clock = job.startStageClock(job.estimateNpmMs)
       let prefix
       let dshKind = ''
       try {
-        const r = await installDsh(job, nodeBin, globalRoot)
+        const r = await installDsh(job, nodeBin, globalRoot, prefixOpts)
         prefix = r.prefix
         dshKind = r.kind
       } finally {
@@ -2167,6 +2420,7 @@ async function runJob(job) {
       job.finishStage()
     }
     if (job.items.includes('plugin')) {
+      if (job.aborted) throw job.cancelledError()
       job.enterStage(stageIdx('plugin'))
       await installPlugin(job)
       job.finishStage()
@@ -2213,6 +2467,7 @@ async function runJob(job) {
   } finally {
     try { job.abortRef.onAbort = null } catch { /* noop */ }
     job.child = null
+    flushInstallLog()
   }
 }
 
@@ -2224,6 +2479,7 @@ function cancelInstall() {
   try { if (job.abortRef.onAbort) job.abortRef.onAbort() } catch { /* noop */ }
   try { if (job.currentDownloadFile) fs.unlinkSync(job.currentDownloadFile) } catch { /* noop */ }
   job.logLine('收到取消请求')
+  flushInstallLog()
   return true
 }
 
@@ -2270,6 +2526,14 @@ module.exports = {
   pickBundledNodeFile,
   verifyUpgradedNode,
   DEFAULT_DL_STALL_MS,
+  // 方案 A 提速新增导出（纯函数与日志冲刷，供单测直接验证）
+  buildElevatedMsiScript,
+  pickBundledPnpmFile,
+  bundledPnpmTgz,
+  npmInstallRegistries,
+  buildNpmInstallArgs,
+  flushInstallLog,
+  NPM_MAX_SOCKETS,
   // 小范围测试入口：纯解析/规划及注入执行，测试不启动安装器、不访问真实注册表。
   _userPath: { parseUserPathQuery, planUserPath, readUserPath, addToUserPath },
 }

@@ -43,21 +43,54 @@ const wwwroot = path.join(root, 'wwwroot')
 const uiFiles = fs.readdirSync(uiSrc).filter((n) => fs.statSync(path.join(uiSrc, n)).isFile())
 const stale = []
 for (const name of uiFiles) {
-  if (name === 'index.html') continue // 产物由 index.html + 内联鲸鱼路径生成，不逐字节相等
   const a = path.join(uiSrc, name)
   const b = path.join(wwwroot, name)
   if (!fs.existsSync(b)) { stale.push(name + '（wwwroot 缺失）'); continue }
+  if (name === 'index.html') {
+    const srcHtml = fs.readFileSync(a, 'utf8')
+    const builtHtml = fs.readFileSync(b, 'utf8')
+    if (builtHtml.includes('__WHALE_PATH__')) {
+      stale.push('index.html（未替换 __WHALE_PATH__）')
+    } else {
+      const m = /<path fill="currentColor" d="([^"]+)"/.exec(builtHtml)
+      if (!m || srcHtml.replace('__WHALE_PATH__', m[1]) !== builtHtml) {
+        stale.push('index.html（与 ui-src/index.html 不同步）')
+      }
+    }
+    continue
+  }
   if (Buffer.compare(fs.readFileSync(a), fs.readFileSync(b)) !== 0) stale.push(name + '（内容不一致）')
 }
 const orphan = fs.readdirSync(wwwroot).filter((n) => !uiFiles.includes(n))
 if (stale.length) problems.push('ui-src 与 wwwroot 不同步：' + stale.join('、') + '（执行 npm run build:assets）')
 if (orphan.length) problems.push('wwwroot 有 ui-src 中已不存在的文件：' + orphan.join('、'))
 
-// ---------- 3) extraResources 源目录 ----------
+// ---------- 3) extraResources 源目录与必备内容 ----------
 for (const r of pkg.build.extraResources || []) {
   const from = typeof r === 'string' ? r : r.from
-  if (from && !fs.existsSync(path.join(root, from))) {
+  if (!from) continue
+  const full = path.join(root, from)
+  if (!fs.existsSync(full)) {
     problems.push('extraResources 源目录缺失：' + from + '（打包会静默跳过，产物将缺少该内容）')
+    continue
+  }
+  const norm = from.replace(/\\/g, '/')
+  if (norm === 'assets/node-dist') {
+    const entries = fs.readdirSync(full)
+    const archives = entries.filter((n) => /\.(msi|zip|tgz)$/i.test(n))
+    if (!archives.some((n) => /\.(msi|zip)$/i.test(n))) {
+      problems.push('assets/node-dist 缺少内置 Node 安装包（.msi/.zip），请先运行 node tools/fetch-node-dist.mjs')
+    }
+    for (const art of archives) {
+      const shaFile = path.join(full, art + '.sha256')
+      if (!fs.existsSync(shaFile) || !fs.readFileSync(shaFile, 'utf8').trim()) {
+        problems.push(`assets/node-dist/${art} 缺少校验文件 ${art}.sha256`)
+      }
+    }
+  } else if (norm === 'assets/dshl-desktop-signin') {
+    if (!fs.existsSync(path.join(full, 'lib', 'index.js'))) {
+      problems.push('assets/dshl-desktop-signin 缺少 lib/index.js')
+    }
   }
 }
 

@@ -297,7 +297,7 @@ function classifyBootFailure(text) {
         targets,
         signature: signatureOf(line),
         eligible: DETERMINISTIC_KINDS.has(rule.kind),
-        line: cleanLine(line).slice(0, LINE_MAX),
+        line: focusLine({ rule, line }),
         reason: rule.describe(target, m),
       }
     }
