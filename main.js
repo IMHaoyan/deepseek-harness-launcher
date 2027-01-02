@@ -175,6 +175,8 @@ desktopShell.registerConfigChannel(ipcMain, {
 let envReport = null
 let envRefreshSeq = 0
 let envForceRefreshCount = 0
+let envRefreshLatest = null // { seq: number, promise: Promise }：当前最高序号在途探测，供被覆盖/跳过的调用方等待最新结果
+let startupBootstrapInFlight = false // 启动首探期（含中断更新自愈 + 首次强探）：期间禁止 onTick 抢跑探测/补启动
 // 显式「升级 Node.js」任务是否停过服务：失败/取消后要负责把服务拉回来（成功路径由 onDone 自动启动）
 let nodeUpgradeRestartPending = false
 // 闸门通知/日志只在本次运行里各发一次，避免每次启动尝试都弹、都写
@@ -254,6 +256,8 @@ async function settleNodeGateAfterInstall(snap) {
 }
 
 async function afterEnvInstallDone(snap) {
+  // 安装收尾已接管启动决策：立即解除延迟补启动标记，避免异步收尾期间被 onTick 抢跑拉起服务。
+  startWhenReady = false
   // 安装完成后：重新探测环境，就绪则自动启动服务并弹出 DSH 独立窗口；
   // 若探测暂未就绪（竞态/文件延迟），由 onTick 补启动。
   await refreshEnv(true)
@@ -435,61 +439,89 @@ async function startNodeUpgradeThenDshUpdate() {
 }
 
 async function refreshEnv(force = false) {
-  // 强制检测（安装完成后）在途期间，直接跳过非强制调用，避免递增 envRefreshSeq 误丢弃强探新鲜结果。
-  if (!force && envForceRefreshCount > 0) return envReport
+  // 强制检测（启动/安装完成后）在途期间，直接跳过非强制调用，避免递增 envRefreshSeq 误丢弃强探新鲜结果；
+  // 若已有在途探测则搭便车等待其落定，避免调用方提前拿到旧 envReport。
+  if (!force && envForceRefreshCount > 0) {
+    return envRefreshLatest ? await envRefreshLatest.promise : envReport
+  }
   // 序号守卫：并发检测时只允许"最新一次调用"的结果写入 envReport，
   // 防止安装期间发起的旧检测（读到半成品文件系统）晚于安装完成后的强制检测返回、把就绪状态覆盖回未就绪。
   const seq = ++envRefreshSeq
   if (force) envForceRefreshCount++
-  try {
-    const report = await envDetect.detectEnv(force)
-    if (!force && envForceRefreshCount > 0) return envReport
-    if (seq !== envRefreshSeq) { log('env refresh result dropped (newer detection in flight)'); return envReport }
-    const changed = !envReport || JSON.stringify(envReport) !== JSON.stringify(report)
-    envReport = report
-    // 环境状态每次变化都落一行完整诊断到日志（排查"控制台显示与检测结果不一致"类问题的第一现场）
-    if (changed) {
-      const s = envDetect.envSummary(report)
-      log(`ENV-DIAG ready=${s.ready} node=${s.node.status}/${s.node.version || '-'} pnpm=${s.pnpm ? s.pnpm.status + '/' + (s.pnpm.version || '-') : '?'} dsh=${s.dsh.status}/${s.dsh.kind}/${s.dsh.version || '-'} plugin=${s.plugin.status} plan=${report.plan ? 'yes' : 'no'}`)
-      if (!s.ready) {
-        log('ENV-DIAG issues: ' + (s.issues.length ? s.issues.join('；') : '(none)'))
-        // 未就绪才多记一行"找过哪些根"：安装完却报未检测到 DSH 时，这一行直接给出两边说的目录
-        log(`ENV-DIAG roots: node=${s.node.path || '-'} dshDir=${s.dsh.dir || '-'} dshRoot=${s.dsh.root || '-'} npmGlobalRoot=${Config.npmGlobalRoot || '-'} npmPrefix=${s.npmPrefix || '-'}`)
+  let settled = false
+  const task = (async () => {
+    try {
+      let report
+      try {
+        report = await envDetect.detectEnv(force)
+      } finally {
+        if (force) envForceRefreshCount = Math.max(0, envForceRefreshCount - 1)
       }
-      // 旧布局（用户级 Node 目录里还装着全局 DSH）：官方 MSI 成为默认安装方式后，这类机器可迁移；只记事实，不静默改环境
-      if (s.legacyNode) {
-        log(`ENV-DIAG legacy-node: ${s.legacyNode.dir}（v${s.legacyNode.version || '?'}${s.legacyNode.otherGlobals.length ? `，另有 ${s.legacyNode.otherGlobals.length} 个全局包` : ''}）→ 可迁移到官方 MSI（只迁移 DSH）`)
+      // 强制检测在途期间，非强制结果不写入；若已有更高序号在途探测，等待其落定而非返回旧 envReport
+      if (!force && envForceRefreshCount > 0) {
+        return envRefreshLatest && envRefreshLatest.seq > seq ? await envRefreshLatest.promise : envReport
       }
-      // 旧版 Node 可升级：只记事实（界面据此给升级卡片），绝不静默升级（要 UAC / 要停服务，必须用户点）
-      if (s.nodeUpgrade) {
-        log(`ENV-DIAG node-upgrade: v${s.nodeUpgrade.from} → Node.js ${s.nodeUpgrade.targetMajor} LTS（方式：${s.nodeUpgrade.mode}${s.nodeUpgrade.dir ? ' · ' + s.nodeUpgrade.dir : ''}）`)
+      if (seq !== envRefreshSeq) {
+        log('env refresh result dropped (newer detection in flight)')
+        return envRefreshLatest && envRefreshLatest.seq > seq ? await envRefreshLatest.promise : envReport
       }
-      broadcastState()
+      const changed = !envReport || JSON.stringify(envReport) !== JSON.stringify(report)
+      envReport = report
+      // 环境状态每次变化都落一行完整诊断到日志（排查"控制台显示与检测结果不一致"类问题的第一现场）
+      if (changed) {
+        const s = envDetect.envSummary(report)
+        log(`ENV-DIAG ready=${s.ready} node=${s.node.status}/${s.node.version || '-'} pnpm=${s.pnpm ? s.pnpm.status + '/' + (s.pnpm.version || '-') : '?'} dsh=${s.dsh.status}/${s.dsh.kind}/${s.dsh.version || '-'} plugin=${s.plugin.status} plan=${report.plan ? 'yes' : 'no'}`)
+        if (!s.ready) {
+          log('ENV-DIAG issues: ' + (s.issues.length ? s.issues.join('；') : '(none)'))
+          // 未就绪才多记一行"找过哪些根"：安装完却报未检测到 DSH 时，这一行直接给出两边说的目录
+          log(`ENV-DIAG roots: node=${s.node.path || '-'} dshDir=${s.dsh.dir || '-'} dshRoot=${s.dsh.root || '-'} npmGlobalRoot=${Config.npmGlobalRoot || '-'} npmPrefix=${s.npmPrefix || '-'}`)
+        }
+        // 旧布局（用户级 Node 目录里还装着全局 DSH）：官方 MSI 成为默认安装方式后，这类机器可迁移；只记事实，不静默改环境
+        if (s.legacyNode) {
+          log(`ENV-DIAG legacy-node: ${s.legacyNode.dir}（v${s.legacyNode.version || '?'}${s.legacyNode.otherGlobals.length ? `，另有 ${s.legacyNode.otherGlobals.length} 个全局包` : ''}）→ 可迁移到官方 MSI（只迁移 DSH）`)
+        }
+        // 旧版 Node 可升级：只记事实（界面据此给升级卡片），绝不静默升级（要 UAC / 要停服务，必须用户点）
+        if (s.nodeUpgrade) {
+          log(`ENV-DIAG node-upgrade: v${s.nodeUpgrade.from} → Node.js ${s.nodeUpgrade.targetMajor} LTS（方式：${s.nodeUpgrade.mode}${s.nodeUpgrade.dir ? ' · ' + s.nodeUpgrade.dir : ''}）`)
+        }
+        broadcastState()
+      }
+      // 桌面壳桥：环境一就绪就尝试连接（失败 fail-closed 回 web runtime，绝不阻塞启动）
+      if (Config.desktopShell && report && report.plan) {
+        void ensureDesktopShellPrepared().then((result) => { if (result.ok) markDesktopShellReady() })
+      }
+      return report
+    } catch (err) {
+      log('env detect failed: ' + err.message)
+      if (seq !== envRefreshSeq && envRefreshLatest && envRefreshLatest.seq > seq) {
+        return await envRefreshLatest.promise
+      }
+      return envReport
+    } finally {
+      settled = true
+      if (envRefreshLatest && envRefreshLatest.seq === seq) envRefreshLatest = null
     }
-    // 桌面壳桥：环境一就绪就尝试连接（失败 fail-closed 回 web runtime，绝不阻塞启动）
-    if (Config.desktopShell && report && report.plan) {
-      void ensureDesktopShellPrepared().then((result) => { if (result.ok) markDesktopShellReady() })
-    }
-    return report
-  } catch (err) {
-    log('env detect failed: ' + err.message)
-    return envReport
-  } finally {
-    if (force) envForceRefreshCount = Math.max(0, envForceRefreshCount - 1)
-  }
+  })()
+  if (!settled) envRefreshLatest = { seq, promise: task }
+  return await task
 }
 
 function envReady() {
   return !!(envReport && envReport.plan)
 }
 
-// 环境就绪后的补启动：安装完成时/用户点启动时环境未就绪 → 记下意图，onTick 检测到就绪后自动拉起
+// 环境就绪后的补启动：安装完成时/启动时/用户点启动时环境未就绪 → 记下意图，onTick 检测到就绪后自动拉起
 let startWhenReady = false
 
 function maybeStartDeferred() {
-  // 闸门开着或正在改写 profile（装/卸插件）时环境再就绪也启动不了：不拦这一下就会每 2 秒空转一次（日志刷屏 + 与 pnpm 争抢 profile）
+  // 闸门、profile 写锁、安装/更新、启动首探或向导未选完时均不抢跑
   const busyProfile = typeof profileOpBusy === 'function' && profileOpBusy()
-  if (startWhenReady && envReady() && !server.running() && !nodeGateState().needed && !busyProfile) {
+  const installJob = envInstall.getJob()
+  const installRunning = !!(installJob && installJob.job && installJob.job.status === 'running')
+  if (startWhenReady && envReady() && !server.running() && !nodeGateState().needed && !busyProfile
+    && !installRunning && !server.startPromise && !serviceStopping()
+    && dshUpdater.getState().status !== 'updating' && !pendingDshUpdateAfterNode
+    && !startupBootstrapInFlight && Config.pluginSetupChoice !== 'pending') {
     startWhenReady = false
     log('environment became ready, starting deferred service')
     void handleStart().then((ok) => { if (ok) return maybeAutoInstallRecommendedPlugins() }) // 基础服务启动完成后，同批补装全部预装插件
@@ -7270,6 +7302,8 @@ async function restartDshForConsole() {
 function openDshOrConsole() {
   // 闸门开启时服务本来就起不来：把控制台的闸门页推到前台，别把用户丢到离线页
   if (nodeGateState().needed) { showConsolePage('main'); return }
+  // 启动首探尚未落定（envReport 仍为 null）：只唤起主窗口展示加载页，避免把"探测中"误判成"环境未就绪"弹环境页
+  if (startupBootstrapInFlight && !envReport) { openWebUi({ loading: true, loadingReason: 'start' }); return }
   // 正在安装预装插件时服务暂缓启动：落回向导进度屏，让用户看到实时进度而不是离线说明页
   if ((typeof pluginSetup !== 'undefined' && pluginSetup.running) || (typeof pluginSetupMeta !== 'undefined' && pluginSetupMeta.preparing)) {
     showConsolePage('wizard')
@@ -9449,8 +9483,9 @@ function maybeSendUsageStats() {
 let tickTimer = null
 function onTick() {
   if (reallyExit || exitCleanupComplete) return
-  // 环境未就绪时周期性重测（缓存 30s 节流），用户在外部装好 Node/DSH 后自动就绪
-  if (!envReady()) void refreshEnv(false)
+  // 环境未就绪时周期性重测（缓存 30s 节流），用户在外部装好 Node/DSH 后自动就绪；
+  // 启动首探期（含中断更新自愈 + 首次强探）与任意强探在途期间不发非强制重测，避免半成品探测/并发干扰。
+  if (!envReady() && !startupBootstrapInFlight && envForceRefreshCount === 0) void refreshEnv(false)
   maybeSendUsageStats()
   expirePluginReceipts() // 动作回执超时兜底：不重启的机器上也要自己退场
   pollManagedPluginDiskChanges() // fs.watch 漏事件兜底：插件状态文件的指纹变了就补一次状态同步
@@ -11632,11 +11667,16 @@ function init() {
   clearStaleNotify()
   migrateLegacyAutostart()
   // 启动默认打开唯一窗口：窗口先出现并显示加载页；首次运行/环境未就绪时控制台自动覆盖到前台。
+  startupBootstrapInFlight = true
   void (async () => {
-    openWebUi({ loading: true, loadingReason: 'start', console: firstRun, consolePage: firstRun ? 'wizard' : 'main' })
-    // 上次 DSH 更新若被中断（装到一半退出启动器），安装目录会残留半套文件 → 先自愈再正式探测/拉服务
-    try { await dshUpdater.recoverInterruptedUpdate() } catch (err) { log('dsh-update: 中断恢复异常：' + (err && err.message ? err.message : String(err))) }
-    await refreshEnv(true)
+    try {
+      openWebUi({ loading: true, loadingReason: 'start', console: firstRun, consolePage: firstRun ? 'wizard' : 'main' })
+      // 上次 DSH 更新若被中断（装到一半退出启动器），安装目录会残留半套文件 → 先自愈再正式探测/拉服务
+      try { await dshUpdater.recoverInterruptedUpdate() } catch (err) { log('dsh-update: 中断恢复异常：' + (err && err.message ? err.message : String(err))) }
+      await refreshEnv(true)
+    } finally {
+      startupBootstrapInFlight = false
+    }
     maybeMigrateDsh()
     // 安装/升级后首次运行：若即将走官方 MSI 首装 Node，则把 Defender 排除项合并到 MSI 同一次 UAC 中，
     // 避免连弹两次 UAC 并确保排除项在 DSH 大量文件落盘前生效；其余场景沿用启动期检查。
@@ -11646,6 +11686,7 @@ function init() {
       void maybeApplyDefenderExclusion()
     }
     if (!envReady()) {
+      if (!SELF_TEST) startWhenReady = true
       showConsolePage(firstRun ? 'wizard' : 'env')
       log('environment not ready, console opened for one-click install')
       // ★ 说明页也要切到实际状态。这条路径以前直接 return，而 startForConsole 在 envReady 那关就
